@@ -1,0 +1,165 @@
+# R-2：从 ffmpeg.org 的官方源码编 LGPL 的 FFmpeg，打成 mediar 的组件包（packaging/build.py ffmpeg），装上以后真出片。
+# 负责人 12-03 批的做法（决策记录 #114）：不下现成的构建，CI 里自己编；不带 --enable-gpl、--enable-nonfree，没有 libx264，
+# H.264 用系统的编码器（Windows Media Foundation、macOS VideoToolbox）。--disable-autodetect，只开列出来的几样，免得连上
+# 虚拟机里碰巧装着的库（装到别人电脑上找不到）；出包时自检查连了哪些库。configure 参数在 packaging/ffmpeg/，编好的程序按
+# 「源码校验值 + 参数文件」缓存。装上以后顺带做 R-4 的验收：逐词导演的两条样片，按需装的 Chrome 和系统 Chrome 逐帧比。
+# 按需跑（决策记录 #55）：[ci:ffmpeg] 跑 Windows，[ci:ffmpeg-mac] 跑 macOS（分钟数按 10 倍计），都不在 [ci:all] 里。
+name: mediar FFmpeg（LGPL）
+
+on:
+  push:
+    branches: ["main", "claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FFMPEG_VERSION: "9.1"
+  FFMPEG_URL: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  # 12-03 下载、用 ffmpeg.org 的发布签名钥（FCF986EA15E6E293A5644F10B4322F04D67658D8）核过签名以后记下的
+  FFMPEG_SHA256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+
+concurrency:
+  group: mediar-ffmpeg-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci:ffmpeg]') || contains(github.event.head_commit.message, '[ci:ffmpeg-mac]') }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci:ffmpeg]')
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: >-
+            make diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: 编好的程序（按源码校验值和 configure 参数缓存，命中就不重编）
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/ffmpeg/built
+          key: mediar-ffmpeg-win-x64-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('packaging/ffmpeg/configure-win-x64.txt') }}
+      - name: 下载源码、核对校验值
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          mkdir -p work/ffmpeg && cd work/ffmpeg
+          curl -sSfL --retry 3 -o ffmpeg.tar.xz "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c -
+          mkdir src && tar xJf ffmpeg.tar.xz -C src --strip-components=1
+      - name: configure（LGPL，静态链接，Media Foundation；参数在 packaging/ffmpeg/configure-win-x64.txt）
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd work/ffmpeg/src
+          ./configure $(cat ../../../packaging/ffmpeg/configure-win-x64.txt) || { tail -60 ffbuild/config.log; exit 1; }
+          grep -E "FFMPEG_LICENSE|FFMPEG_CONFIGURATION" config.h
+      - name: make（出包要的几样放进 work/ffmpeg/built）
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd work/ffmpeg/src && make -j4 >../make.log 2>&1 || { tail -80 ../make.log; exit 1; }
+          mkdir -p ../built && cp RELEASE config.h LICENSE.md COPYING.LGPLv2.1 ffmpeg.exe ffprobe.exe ../built/
+      - name: 出包（build.py ffmpeg：自检功能清单、h264_mf、只连系统 DLL）
+        shell: msys2 {0}
+        run: |
+          python -X utf8 -I packaging/build.py ffmpeg --platform win-x64 --src work/ffmpeg/built \
+            --ffmpeg work/ffmpeg/built/ffmpeg.exe --ffprobe work/ffmpeg/built/ffprobe.exe --out work/ffmpeg/pkg \
+            --source-url "$FFMPEG_URL" --source-sha256 "$FFMPEG_SHA256" --manifest-out work/ffmpeg/pkg/components.json
+      - name: 装上以后真出片（mediar runtime install --from、doctor、Studio 的命令、ProRes 4444、loudnorm、test_mediar_studio）
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem work/ffmpeg/pkg/mediar-ffmpeg-*.zip | Select-Object -First 1
+          python -X utf8 -I scripts/ci/ffmpeg_lgpl_check.py --pkg $pkg.FullName --manifest work/ffmpeg/pkg/components.json --studio
+      - name: R-4 逐词导演两条样片，按需装的 Chrome 和系统 Chrome 逐帧比（这个 ffmpeg + 官方地址装的 Node、Chrome）
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem work/ffmpeg/pkg/mediar-ffmpeg-*.zip | Select-Object -First 1
+          python -X utf8 -I scripts/ci/engine_chrome_compare.py --pkg $pkg.FullName --manifest work/ffmpeg/pkg/components.json --out work/ffmpeg/r4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mediar-ffmpeg-windows
+          path: |
+            work/ffmpeg/pkg/
+            work/ffmpeg/make.log
+            work/ffmpeg/r4/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci:ffmpeg-mac]')
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: nasm（x86_64 交叉编译的汇编）
+        run: brew install nasm
+      - name: 编好的程序（按源码校验值和 configure 参数缓存，命中就不重编）
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/ffmpeg/built-*
+          key: mediar-ffmpeg-mac-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('packaging/ffmpeg/configure-mac.txt') }}
+      - name: 下载源码、核对校验值
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p work/ffmpeg && cd work/ffmpeg
+          curl -sSfL --retry 3 -o ffmpeg.tar.xz "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | shasum -a 256 -c -
+          for a in arm64 x64; do mkdir src-$a && tar xJf ffmpeg.tar.xz -C src-$a --strip-components=1; done
+      - name: 编 arm64 和 x86_64（LGPL，VideoToolbox；参数在 packaging/ffmpeg/configure-mac.txt）
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          common=$(cat packaging/ffmpeg/configure-mac.txt)
+          (cd work/ffmpeg/src-arm64 && ./configure $common --arch=arm64 --cc="clang -arch arm64" || { tail -60 ffbuild/config.log; exit 1; })
+          (cd work/ffmpeg/src-x64 && ./configure $common --enable-cross-compile --target-os=darwin --arch=x86_64 --cc="clang -arch x86_64" \
+            || { tail -60 ffbuild/config.log; exit 1; })
+          for a in arm64 x64; do (cd work/ffmpeg/src-$a && make -j4 >../make-$a.log 2>&1 || { tail -80 ../make-$a.log; exit 1; }); done
+          file work/ffmpeg/src-*/ffmpeg
+          for a in arm64 x64; do mkdir -p work/ffmpeg/built-$a && (cd work/ffmpeg/src-$a && cp RELEASE config.h LICENSE.md COPYING.LGPLv2.1 ffmpeg ffprobe ../built-$a/); done
+      - name: 出包（build.py ffmpeg：arm64 的跑自检，x86_64 的只看文件）
+        run: |
+          set -e
+          for a in arm64 x64; do
+            python -X utf8 -I packaging/build.py ffmpeg --platform mac-$a --src work/ffmpeg/built-$a \
+              --ffmpeg work/ffmpeg/built-$a/ffmpeg --ffprobe work/ffmpeg/built-$a/ffprobe --out work/ffmpeg/pkg \
+              --source-url "$FFMPEG_URL" --source-sha256 "$FFMPEG_SHA256" --manifest-out work/ffmpeg/pkg/components.json
+          done
+          otool -L work/ffmpeg/built-x64/ffmpeg
+          arch -x86_64 work/ffmpeg/built-x64/ffmpeg -hide_banner -version | head -3 || echo "这台没有 Rosetta，x86_64 的没跑"
+      - name: 装上以后真出片（arm64 的包）
+        run: python -X utf8 -I scripts/ci/ffmpeg_lgpl_check.py --pkg work/ffmpeg/pkg/mediar-ffmpeg-${FFMPEG_VERSION}-mac-arm64.tar.gz --manifest work/ffmpeg/pkg/components.json --studio
+      - name: R-4 逐词导演两条样片，按需装的 Chrome 和系统 Chrome 逐帧比
+        run: python -X utf8 -I scripts/ci/engine_chrome_compare.py --pkg work/ffmpeg/pkg/mediar-ffmpeg-${FFMPEG_VERSION}-mac-arm64.tar.gz --manifest work/ffmpeg/pkg/components.json --out work/ffmpeg/r4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mediar-ffmpeg-macos
+          path: |
+            work/ffmpeg/pkg/
+            work/ffmpeg/make-*.log
+            work/ffmpeg/r4/
+          if-no-files-found: ignore
+          retention-days: 7

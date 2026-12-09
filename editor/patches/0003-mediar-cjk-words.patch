@@ -1,0 +1,274 @@
+diff --git a/crates/edit/src/transcript.rs b/crates/edit/src/transcript.rs
+index 849704fd..c7e04f19 100644
+--- a/crates/edit/src/transcript.rs
++++ b/crates/edit/src/transcript.rs
+@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
+ use std::sync::Arc;
+ 
+ use filmcraft_project::{Caption, ClipId, ItemId, Sequence, TrackId, Transcript};
++use filmcraft_project::transcript::needs_space;
+ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
+ 
+ use crate::EditCtx;
+@@ -377,10 +378,12 @@ pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate)
+         if i > a {
+             let prev = &words[i - 1];
+             let cur = *lines.last().unwrap_or(&0);
+-            let fits_line = cur + 1 + len <= max_chars;
++            // mediar: no space between CJK words, so a CJK line holds max_chars characters
++            let sep = usize::from(needs_space(&prev.text, &w.text));
++            let fits_line = cur + sep + len <= max_chars;
+             let fits = fits_line || lines.len() < max_lines;
+             let used: usize = lines.iter().sum::<usize>() + lines.len() - 1;
+-            let sentence_end = prev.text.ends_with(['.', '?', '!']) && used * 2 >= cap_chars;
++            let sentence_end = prev.text.ends_with(['.', '?', '!', '。', '？', '！']) && used * 2 >= cap_chars;
+             let brk =
+                 !fits || w.speaker != prev.speaker || w.start - prev.end >= rules.break_pause || w.end - words[a].start > rules.max_duration || sentence_end;
+             if brk {
+@@ -391,7 +394,7 @@ pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate)
+             }
+             if fits_line {
+                 if let Some(l) = lines.last_mut() {
+-                    *l += 1 + len;
++                    *l += sep + len;
+                 }
+             } else {
+                 lines.push(len);
+@@ -411,10 +414,13 @@ pub fn caption_blocks(words: &[SeqWord], rules: &CaptionRules, rate: FrameRate)
+         let mut text_lines: Vec<String> = vec![String::new()];
+         for w in &words[g.clone()] {
+             let Some(l) = text_lines.last_mut() else { break };
++            let sep = needs_space(l, &w.text);
+             if l.is_empty() {
+                 l.push_str(&w.text);
+-            } else if l.chars().count() + 1 + w.text.chars().count() <= max_chars {
+-                l.push(' ');
++            } else if l.chars().count() + usize::from(sep) + w.text.chars().count() <= max_chars {
++                if sep {
++                    l.push(' ');
++                }
+                 l.push_str(&w.text);
+             } else {
+                 text_lines.push(w.text.clone());
+diff --git a/crates/edit/src/transcript/tests.rs b/crates/edit/src/transcript/tests.rs
+index bc2d234c..25634c01 100644
+--- a/crates/edit/src/transcript/tests.rs
++++ b/crates/edit/src/transcript/tests.rs
+@@ -363,3 +363,32 @@ fn a_long_repeated_prefix_does_not_make_search_quadratic() {
+     // (a quadratic search would need ~10^8 comparisons here; the result is the check, not a clock)
+     assert!(search(&words, &query).is_empty());
+ }
++
++/// mediar: per-character CJK words make captions without spaces; a CJK line holds `max_chars`
++/// characters, and 。？！ end a sentence like . ? ! do.
++#[test]
++fn cjk_captions_have_no_spaces_and_count_characters() {
++    let text = ["这", "个", "叫", "老", "黄", "的", "男", "人", "，", "又", "回", "来", "了", "。", "11", "月", "23", "号", "AI", "芯", "片"];
++    let words: Vec<SeqWord> = text
++        .iter()
++        .enumerate()
++        .map(|(i, t)| SeqWord {
++            text: (*t).to_string(),
++            start: R.tick_of(i as i64 * 5),
++            end: R.tick_of(i as i64 * 5 + 5),
++            clip: ClipId(1),
++            item: MEDIA,
++            index: i,
++            track: 0,
++            speaker: None,
++            confidence: 1.0,
++        })
++        .collect();
++    let rules = CaptionRules { max_chars: 12, lines: 1, ..Default::default() };
++    let b = caption_blocks(&words, &rules, R);
++    check_blocks(&b, &rules);
++    let texts: Vec<&str> = b.iter().map(|x| x.text.as_str()).collect();
++    assert_eq!(texts.first(), Some(&"这个叫老黄的男人，又回来"), "{texts:?}");
++    assert!(texts.iter().all(|t| !t.contains(' ')), "no spaces between CJK words: {texts:?}");
++    assert_eq!(texts.join(""), "这个叫老黄的男人，又回来了。11月23号AI芯片");
++}
+diff --git a/crates/engine/src/transcript.rs b/crates/engine/src/transcript.rs
+index 5b826974..530f0a67 100644
+--- a/crates/engine/src/transcript.rs
++++ b/crates/engine/src/transcript.rs
+@@ -264,7 +264,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
+     let paras: Vec<Value> = tx::paragraphs(&words, gap)
+         .into_iter()
+         .map(|r| {
+-            let text = words[r.clone()].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
++            let text = filmcraft_project::transcript::join_words(words[r.clone()].iter().map(|w| w.text.as_str()));
+             json!({"from": r.start, "to": r.end - 1, "speaker": words[r.start].speaker, "start": words[r.start].start.0, "end": words[r.end - 1].end.0, "text": text})
+         })
+         .collect();
+diff --git a/crates/project/src/transcript.rs b/crates/project/src/transcript.rs
+index a95c7655..0476209f 100644
+--- a/crates/project/src/transcript.rs
++++ b/crates/project/src/transcript.rs
+@@ -12,6 +12,47 @@
+ use filmcraft_time::{Tick, TimeRange};
+ use serde::{Deserialize, Serialize};
+ 
++/// mediar: a Han ideograph, kana or hangul syllable: scripts written without spaces between words,
++/// where every character is a word of its own for timing (speech recognition) and for layout.
++pub fn is_cjk(c: char) -> bool {
++    matches!(c as u32,
++        0x3040..=0x30FF       // hiragana, katakana
++        | 0x3400..=0x4DBF     // CJK extension A
++        | 0x4E00..=0x9FFF     // CJK unified ideographs
++        | 0xAC00..=0xD7AF     // hangul syllables
++        | 0xF900..=0xFAFF     // CJK compatibility ideographs
++        | 0x20000..=0x2FA1F)  // CJK extensions B–F, compatibility supplement
++}
++
++/// mediar: full-width punctuation and symbols of CJK text (、。，！？：；「」 and the like).
++pub fn is_cjk_punct(c: char) -> bool {
++    matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF)
++}
++
++/// mediar: whether two words written next to each other need a space between them: not when either
++/// side of the join is CJK text or CJK punctuation ("这个" + "叫", "11" + "月", "AI" + "芯片").
++pub fn needs_space(before: &str, after: &str) -> bool {
++    match (before.chars().next_back(), after.chars().next()) {
++        (Some(a), Some(b)) => !(is_cjk(a) || is_cjk(b) || is_cjk_punct(a) || is_cjk_punct(b)),
++        _ => false,
++    }
++}
++
++/// mediar: words joined into running text, with spaces only where [`needs_space`] wants one.
++pub fn join_words<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
++    let mut out = String::new();
++    for w in words {
++        if w.is_empty() {
++            continue;
++        }
++        if needs_space(&out, w) {
++            out.push(' ');
++        }
++        out.push_str(w);
++    }
++    out
++}
++
+ /// One transcribed word.
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct Word {
+@@ -98,9 +139,10 @@ impl Transcript {
+         })
+     }
+ 
+-    /// The text of all words joined by spaces.
++    /// The text of all words, joined by spaces except next to Chinese, Japanese or Korean text
++    /// ([`join_words`]).
+     pub fn text(&self) -> String {
+-        self.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
++        join_words(self.words.iter().map(|w| w.text.as_str()))
+     }
+ 
+     /// Indices of the words overlapping the media range.
+@@ -218,3 +260,20 @@ mod tests {
+         assert_eq!(t.text(), "Um, Don't! go");
+     }
+ }
++
++#[cfg(test)]
++mod mediar_cjk_tests {
++    use super::*;
++
++    #[test]
++    fn cjk_words_join_without_spaces() {
++        assert_eq!(join_words(["这个", "叫", "老", "黄", "的", "男人"]), "这个叫老黄的男人");
++        assert_eq!(join_words(["又", "回来", "了", "11", "月", "23", "号"]), "又回来了11月23号");
++        assert_eq!(join_words(["AI", "芯片"]), "AI芯片");
++        assert_eq!(join_words(["当上", "CEO", "以后"]), "当上CEO以后");
++        assert_eq!(join_words(["the", "quick", "fox,"]), "the quick fox,");
++        assert_eq!(join_words(["牌局，", "牌桌"]), "牌局，牌桌");
++        assert_eq!(join_words(["", "a", "", "b"]), "a b");
++        assert!(needs_space("word", "word") && !needs_space("", "word") && !needs_space("こんにちは", "世界"));
++    }
++}
+diff --git a/crates/speech/src/whisper/tokenizer.rs b/crates/speech/src/whisper/tokenizer.rs
+index e9eba332..ac469ea8 100644
+--- a/crates/speech/src/whisper/tokenizer.rs
++++ b/crates/speech/src/whisper/tokenizer.rs
+@@ -127,6 +127,9 @@ impl Tokenizer {
+ 
+ /// Group text tokens into words: a token whose text starts with a space starts a new word;
+ /// punctuation-only tokens join the word before them (opening quotes/brackets the word after).
++/// mediar: Chinese, Japanese and Korean are written without spaces, so a token that begins a CJK
++/// character, or that follows CJK text, also starts a new word ([`cjk_break`]); otherwise a whole
++/// sentence was one word with one time, and captions made from it could not be timed per character.
+ /// Returns (word text, token index range).
+ pub fn group_words(tok: &Tokenizer, ids: &[u32]) -> Vec<(String, std::ops::Range<usize>)> {
+     let mut groups: Vec<(Vec<u8>, std::ops::Range<usize>)> = Vec::new();
+@@ -154,7 +157,7 @@ pub fn group_words(tok: &Tokenizer, ids: &[u32]) -> Vec<(String, std::ops::Range
+             continue;
+         }
+         match groups.last_mut() {
+-            Some(g) if !starts_space => {
++            Some(g) if !starts_space && (punct || !cjk_break(&g.0, b)) => {
+                 g.0.extend_from_slice(b);
+                 g.1.end = i + 1;
+             }
+@@ -172,10 +175,62 @@ pub fn group_words(tok: &Tokenizer, ids: &[u32]) -> Vec<(String, std::ops::Range
+     groups.into_iter().map(|(b, r)| (String::from_utf8_lossy(&b).trim().to_string(), r)).filter(|(t, _)| !t.is_empty()).collect()
+ }
+ 
++/// mediar: whether the token `next` starts a new word after the bytes `prev` because of CJK text:
++/// it begins a CJK character, or `prev` ends with CJK text or CJK punctuation. A token that begins
++/// with UTF-8 continuation bytes only finishes the character the previous token began, so it stays.
++fn cjk_break(prev: &[u8], next: &[u8]) -> bool {
++    use filmcraft_project::transcript::{is_cjk, is_cjk_punct};
++    let Some(&first) = next.first() else { return false };
++    if (0x80..0xC0).contains(&first) {
++        return false;
++    }
++    let len = match first {
++        0x00..=0x7F => 1,
++        0xC0..=0xDF => 2,
++        0xE0..=0xEF => 3,
++        _ => 4,
++    };
++    let starts = next.get(..len).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.chars().next()).is_some_and(is_cjk);
++    let ends = String::from_utf8_lossy(prev).chars().next_back().is_some_and(|c| is_cjk(c) || is_cjk_punct(c));
++    starts || ends
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    /// A tokenizer whose vocabulary is exactly `tokens` (ids 0…), written the way tokenizer.json
++    /// writes byte-level BPE entries.
++    fn tiny(tokens: &[&[u8]]) -> Tokenizer {
++        let to_char: HashMap<u8, char> = unicode_to_byte().into_iter().map(|(c, b)| (b, c)).collect();
++        let vocab: serde_json::Map<String, serde_json::Value> =
++            tokens.iter().enumerate().map(|(i, b)| (b.iter().map(|x| to_char[x]).collect::<String>(), serde_json::json!(i))).collect();
++        let added: Vec<serde_json::Value> = ["<|endoftext|>", "<|startoftranscript|>", "<|transcribe|>", "<|notimestamps|>", "<|0.00|>"]
++            .iter()
++            .enumerate()
++            .map(|(i, c)| serde_json::json!({"id": 1000 + i, "content": c}))
++            .collect();
++        Tokenizer::from_json(&serde_json::json!({"model": {"vocab": vocab}, "added_tokens": added}).to_string()).unwrap()
++    }
++
++    /// mediar: CJK text splits into words at every character (or multi-character token), a
++    /// character split over two tokens stays one word, punctuation joins the word before it, and
++    /// digits, Latin words and spaced words around CJK text are words of their own.
++    #[test]
++    fn cjk_text_is_split_into_words() {
++        let lao = "老".as_bytes();
++        let t = tiny(&["这个".as_bytes(), "叫".as_bytes(), &lao[..2], &lao[2..], "黄的".as_bytes(), "，".as_bytes(), b"11", "月".as_bytes(), b"AI", b" the"]);
++        let words: Vec<(String, std::ops::Range<usize>)> = group_words(&t, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
++        let texts: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
++        assert_eq!(texts, ["这个", "叫", "老", "黄的，", "11", "月", "AI", "the"]);
++        assert_eq!(words[2].1, 2..4, "the character split over two tokens is one word with both tokens");
++        assert_eq!(words[3].1, 4..6);
++        // Latin text keeps the old behaviour: a word starts at a token beginning with a space
++        let t = tiny(&[b" hello", b"wor", b"ld", b",", b" again"]);
++        let texts: Vec<String> = group_words(&t, &[0, 1, 2, 3, 4]).into_iter().map(|w| w.0).collect();
++        assert_eq!(texts, ["helloworld,", "again"]);
++    }
++
+     #[test]
+     fn sparse_huge_vocab_id_is_rejected_before_allocation() {
+         let json = format!(r#"{{"model":{{"vocab":{{"x":{}}}}},"added_tokens":[]}}"#, MAX_VOCAB_ID + 1);

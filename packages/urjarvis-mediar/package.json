@@ -1,0 +1,61 @@
+{
+  "name": "@mediar/urjarvis-mediar",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "description": "mediar：让贾维斯的 agent 出片、改片（可分发版：用这台机器上装的 mediar 运行时），带界面里的 mediar 卡片",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./mcp": "./mcp.js",
+    "./skills": "./skills.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./mcp/locale/*.json": "./locale/mcp/*.json",
+    "./skills/locale/*.json": "./locale/skills/*.json",
+    "./icon": "./icon.svg",
+    "./mcp/icon": "./icon.svg",
+    "./skills/icon": "./icon.svg"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": "*",
+    "@deepseek-ai/dsh-skill-filesystem": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-mcp-client": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-skill-filesystem": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "icon": "./icon.svg",
+  "files": [
+    "locale/*.json",
+    "locale/mcp/*.json",
+    "locale/skills/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "mcp.js",
+    "skills.js",
+    "index.js",
+    "client.js"
+  ]
+}

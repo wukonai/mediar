@@ -1,0 +1,535 @@
+{
+ "schema": "mediar.components/1",
+ "doc": "mediar 运行时的组件清单（开发文档 R-1）。读它的是 studio/components.py；装到 MEDIAR_HOME/runtime/<组件>/<版本>/，<组件>/current.json 记当前用哪个版本。sha256 为 null 的平台还没核对过来源或还没定（pending 写原因），安装时一律拒绝，不落地。entries 是解压后（从 root 子目录算起）各个可执行文件的相对路径。",
+ "platforms": [
+  "win-x64",
+  "mac-arm64",
+  "mac-x64",
+  "linux-x64"
+ ],
+ "components": [
+  {
+   "name": "core",
+   "version": "0.1.0",
+   "license": "专有（mediar）",
+   "notice": {
+    "spdx": "LicenseRef-mediar",
+    "own": true
+   },
+   "required": "core",
+   "about": "studio/ + skills/ + scripts/ + bin/ + integrations/：mediar 命令行、MCP 服务、技能说明、生成贾维斯接入包（mediar mcp install --client urjarvis 用）",
+   "pending": "R-8 打包时生成，地址和校验值由发布脚本写进来",
+   "platforms": {
+    "win-x64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "zip",
+     "root": "",
+     "entries": {
+      "mediar": "bin/mediar.cmd"
+     }
+    },
+    "mac-arm64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "mediar": "bin/mediar"
+     }
+    },
+    "mac-x64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "mediar": "bin/mediar"
+     }
+    },
+    "linux-x64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "mediar": "bin/mediar"
+     }
+    }
+   }
+  },
+  {
+   "name": "python",
+   "version": "3.12.10",
+   "license": "PSF",
+   "notice": {
+    "spdx": "PSF-2.0",
+    "texts": [
+     "LICENSE.txt"
+    ],
+    "source": "https://www.python.org/downloads/source/",
+    "obligations": "附 CPython 的 LICENSE.txt；macOS 的独立构建静态链进去的库（bundles）各附原文，原文在 packaging/licenses/python-build-standalone/（包里没带）",
+    "bundles": [
+     {
+      "name": "bzip2",
+      "version": "1.0.8",
+      "spdx": "bzip2-1.0.6",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.bzip2.txt"
+     },
+     {
+      "name": "Expat",
+      "version": "2.11.0",
+      "spdx": "MIT",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.expat.txt"
+     },
+     {
+      "name": "libffi",
+      "version": "3.8.2",
+      "spdx": "MIT",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.libffi.txt"
+     },
+     {
+      "name": "mpdecimal",
+      "version": "4.0.0",
+      "spdx": "BSD-2-Clause",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.mpdecimal.txt"
+     },
+     {
+      "name": "OpenSSL",
+      "version": "3.5.10",
+      "spdx": "Apache-2.0",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.openssl-3.txt"
+     },
+     {
+      "name": "SQLite",
+      "version": "3.54.1",
+      "spdx": "blessing",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.sqlite.txt",
+      "note": "公有领域，附 SQLite 的声明"
+     },
+     {
+      "name": "Tcl",
+      "version": "9.0.4",
+      "spdx": "TCL",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.tcl.txt"
+     },
+     {
+      "name": "Tk",
+      "version": "9.0.4",
+      "spdx": "TCL",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.tcl.txt"
+     },
+     {
+      "name": "libuuid",
+      "version": "1.0.3",
+      "spdx": "BSD-3-Clause",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.libuuid.txt"
+     },
+     {
+      "name": "xz（liblzma）",
+      "version": "5.8.4",
+      "spdx": "0BSD",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.liblzma.txt"
+     },
+     {
+      "name": "zstd",
+      "version": "1.6.0",
+      "spdx": "BSD-3-Clause",
+      "platforms": [
+       "mac-arm64",
+       "mac-x64"
+      ],
+      "text": "python-build-standalone/LICENSE.zstd.txt"
+     },
+     {
+      "name": "OpenSSL（libssl、libcrypto）",
+      "spdx": "Apache-2.0",
+      "platforms": [
+       "win-x64"
+      ],
+      "text": "Apache-2.0.txt",
+      "note": "python.org 的 embeddable 包带的 DLL，版本没核对；附 Apache-2.0 标准原文"
+     }
+    ],
+    "note": "12-03 CI 实测：Windows 的 embeddable 包不带任何第三方包就能跑 mediar 命令、MCP（56 个工具）和 studio 的 53 个模块；numpy、Pillow 只有研究用的 studio/research/dissect.py 要，不带。certifi 不用带：12-03 CI 实测 macOS 的独立构建（自带 OpenSSL）默认读系统的 /private/etc/ssl/cert.pem，不带 certifi 能验 HTTPS"
+   },
+   "required": "core",
+   "about": "跑 core 的 Python（Windows 用 python.org 的官方 embeddable 包 3.12.10，3.12 后面的版本 python.org 不出 Windows 包了；macOS 用 python-build-standalone 的可重定位构建 3.12.16，负责人 12-03 批）",
+   "platforms": {
+    "win-x64": {
+     "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+     "sha256": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+     "size": 11133606,
+     "unpack": "zip",
+     "root": "",
+     "entries": {
+      "python": "python.exe"
+     }
+    },
+    "mac-arm64": {
+     "version": "3.12.16",
+     "notice_texts": [
+      "lib/python3.12/LICENSE.txt"
+     ],
+     "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only.tar.gz",
+     "sha256": "0e261d16dc690890b864c7e4895dd353b2b90d53177822ad3c16c5949e1417c2",
+     "size": 25406868,
+     "unpack": "tar.gz",
+     "root": "python",
+     "entries": {
+      "python": "bin/python3"
+     }
+    },
+    "mac-x64": {
+     "version": "3.12.16",
+     "notice_texts": [
+      "lib/python3.12/LICENSE.txt"
+     ],
+     "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-apple-darwin-install_only.tar.gz",
+     "sha256": "5f511089f588c511ed3c26bbbc1de5047dcbead229d2a715160f4dd159c0180e",
+     "size": 25125251,
+     "unpack": "tar.gz",
+     "root": "python",
+     "entries": {
+      "python": "bin/python3"
+     }
+    }
+   }
+  },
+  {
+   "name": "node",
+   "version": "24.23.0",
+   "license": "MIT",
+   "notice": {
+    "spdx": "MIT",
+    "texts": [
+     "LICENSE"
+    ],
+    "source": "https://github.com/nodejs/node",
+    "obligations": "附 LICENSE（里面含 Node 自带的第三方库的许可）"
+   },
+   "required": "core",
+   "about": "只给 Chrome 渲染脚本（chrome_html_renderer.mjs 这类）用；形态 1 的桌面壳自带 Node 时不用另装",
+   "platforms": {
+    "win-x64": {
+     "url": "https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-x64.zip",
+     "sha256": "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
+     "size": 37837704,
+     "unpack": "zip",
+     "root": "node-v24.23.0-win-x64",
+     "entries": {
+      "node": "node.exe"
+     }
+    },
+    "mac-arm64": {
+     "url": "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.xz",
+     "sha256": "4826b81554389e505b393282725544a0dbf3604701d6a1f3701810632200c017",
+     "size": 27561352,
+     "unpack": "tar.xz",
+     "root": "node-v24.23.0-darwin-arm64",
+     "entries": {
+      "node": "bin/node"
+     }
+    },
+    "mac-x64": {
+     "url": "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-x64.tar.xz",
+     "sha256": "8013a7c72370838f725c1bd38ca6929b80c55feec57a0503b0eae0ed979558b0",
+     "size": 29363268,
+     "unpack": "tar.xz",
+     "root": "node-v24.23.0-darwin-x64",
+     "entries": {
+      "node": "bin/node"
+     }
+    },
+    "linux-x64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "tar.xz",
+     "root": "node-v24.23.0-linux-x64",
+     "entries": {
+      "node": "bin/node"
+     },
+     "pending": "Linux 不在负责人批的下载里（决策记录 #114）；容器和 CI 用系统的 node"
+    }
+   }
+  },
+  {
+   "name": "chromium",
+   "version": "158.0.8127.107",
+   "license": "BSD-3-Clause 等（Chromium）",
+   "notice": {
+    "spdx": "BSD-3-Clause",
+    "texts": [
+     "LICENSE.headless_shell"
+    ],
+    "source": "https://chromium.googlesource.com/chromium/src",
+    "obligations": "附包里的 LICENSE.headless_shell（Chromium 和它带的第三方库的许可全文）"
+   },
+   "required": "core",
+   "about": "无头渲染 HTML 模板；用 Chrome for Testing 的 chrome-headless-shell，版本写死在这里，首次要用时由 mediar runtime install 下载",
+   "platforms": {
+    "win-x64": {
+     "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/win64/chrome-headless-shell-win64.zip",
+     "sha256": "8d16d67cab7cd6a45a90af8cb56446c02afad7e5d6f2e3741f026054607b7de8",
+     "size": 129064493,
+     "unpack": "zip",
+     "root": "chrome-headless-shell-win64",
+     "entries": {
+      "chrome": "chrome-headless-shell.exe"
+     }
+    },
+    "mac-arm64": {
+     "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-arm64/chrome-headless-shell-mac-arm64.zip",
+     "sha256": "9ab7c86e4bee7ad5d0d6ae4eb7f23ebf82392cb404ed1e92664095bd152265e7",
+     "size": 105065585,
+     "unpack": "zip",
+     "root": "chrome-headless-shell-mac-arm64",
+     "entries": {
+      "chrome": "chrome-headless-shell"
+     }
+    },
+    "mac-x64": {
+     "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-x64/chrome-headless-shell-mac-x64.zip",
+     "sha256": "342b6f94805bc36cfd19118e34991d8416956d79189cf027c6c1fd74d75b91b7",
+     "size": 111826542,
+     "unpack": "zip",
+     "root": "chrome-headless-shell-mac-x64",
+     "entries": {
+      "chrome": "chrome-headless-shell"
+     }
+    },
+    "linux-x64": {
+     "url": null,
+     "sha256": null,
+     "size": null,
+     "unpack": "zip",
+     "root": "chrome-headless-shell-linux64",
+     "entries": {
+      "chrome": "chrome-headless-shell"
+     },
+     "pending": "Linux 不在负责人批的下载里（决策记录 #114）"
+    }
+   }
+  },
+  {
+   "name": "fonts",
+   "version": "baf0f2ccd1745893aa6337a35141ec12a23d4fc1",
+   "license": "SIL OFL 等（craft-fonts 里每个字体各自的许可）",
+   "notice": {
+    "spdx": "OFL-1.1",
+    "texts": [
+     "fonts/*/OFL.txt"
+    ],
+    "source": "https://github.com/storytold/craft-fonts/tree/baf0f2ccd1745893aa6337a35141ec12a23d4fc1",
+    "obligations": "每个字体附它自己的 OFL 全文（packaging/notices.py --fonts 按字体包清单复制）；字体文件原样编进去，版权在字体的 name 表里；不单独卖字体；改字体文件时不能用保留字体名（现在只有 NanumGothic 有；mediar 不改字体文件，合成粗体是画的时候算的）"
+   },
+   "required": "on_demand",
+   "about": "编辑器的字体包 craft-fonts（固定提交，scripts/fetch_craft_fonts.py 逐个核对 sha256），编译时经 CRAFT_FONTS_DIR 编进 mediar 编辑器（和 FilmCraft 官方发布版一样），中文的 Noto Sans CJK SC 也在里面；许可核对 packaging/font_audit.py（R-6）",
+   "pending": "编进 mediar 编辑器（editor-cli、editor-desktop），不单独装",
+   "platforms": {}
+  },
+  {
+   "name": "ffmpeg",
+   "version": "9.1",
+   "license": "LGPL-2.1-or-later（不带 --enable-gpl 的构建）",
+   "notice": {
+    "spdx": "LGPL-2.1-or-later",
+    "texts": [
+     "LICENSE.md",
+     "COPYING.LGPLv2.1"
+    ],
+    "obligations": "LGPL：附许可全文；写明构建配置（configure 参数，不能有 --enable-gpl、--enable-nonfree）；给出对应版本源码的下载地址；作为单独的程序调用，用户可以换成自己的 ffmpeg",
+    "build_config": {
+     "mac-arm64": "--prefix=/opt/mediar-ffmpeg --disable-autodetect --enable-zlib --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --disable-doc --disable-ffplay --disable-debug --disable-indevs --enable-indev=lavfi --disable-outdevs --extra-cflags='-mmacosx-version-min=11.0' --extra-ldflags='-mmacosx-version-min=11.0' --arch=arm64 --cc='clang -arch arm64'",
+     "mac-x64": "--prefix=/opt/mediar-ffmpeg --disable-autodetect --enable-zlib --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --disable-doc --disable-ffplay --disable-debug --disable-indevs --enable-indev=lavfi --disable-outdevs --extra-cflags='-mmacosx-version-min=11.0' --extra-ldflags='-mmacosx-version-min=11.0' --enable-cross-compile --target-os=darwin --arch=x86_64 --cc='clang -arch x86_64'",
+     "win-x64": "--prefix=/opt/mediar-ffmpeg --disable-autodetect --enable-zlib --enable-mediafoundation --enable-w32threads --disable-doc --disable-ffplay --disable-debug --disable-indevs --enable-indev=lavfi --disable-outdevs --extra-ldflags=-static --pkg-config-flags=--static"
+    },
+    "source": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+   },
+   "required": "core",
+   "about": "混音、拼接、实拍慢推、测量；商用包里只能放 LGPL 构建",
+   "platforms": {
+    "mac-arm64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/ffmpeg/9.1/mediar-ffmpeg-9.1-mac-arm64.tar.gz",
+     "sha256": "7d9aac88da057e759a3d65ecb41365d2ad827c5dfd8acadfe6583501140d08f3",
+     "size": 21147401,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "ffmpeg": "bin/ffmpeg",
+      "ffprobe": "bin/ffprobe"
+     }
+    },
+    "mac-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/ffmpeg/9.1/mediar-ffmpeg-9.1-mac-x64.tar.gz",
+     "sha256": "db2178c02769556a2e2eed4a5badfb80a7113e50c07761666c0a82f39f88dd13",
+     "size": 22793388,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "ffmpeg": "bin/ffmpeg",
+      "ffprobe": "bin/ffprobe"
+     }
+    },
+    "win-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/ffmpeg/9.1/mediar-ffmpeg-9.1-win-x64.zip",
+     "sha256": "7d0f0d7a284f44e465805625c36e888ca2f42da9cd462e68c9b593d05ee19492",
+     "size": 26391979,
+     "unpack": "zip",
+     "root": "",
+     "entries": {
+      "ffmpeg": "bin/ffmpeg.exe",
+      "ffprobe": "bin/ffprobe.exe"
+     }
+    }
+   }
+  },
+  {
+   "name": "editor-cli",
+   "version": "0.20.1-mediar.6",
+   "license": "FilmCraft 的许可（见发布页）",
+   "notice": {
+    "spdx": "MIT OR Apache-2.0",
+    "texts": [
+     "LICENSE-MIT",
+     "LICENSE-APACHE",
+     "NOTICE"
+    ],
+    "source": "https://github.com/storytold/filmcraft/tree/v0.20.1",
+    "obligations": "保留 NOTICE；ArtCraft 的名字、字标、标志不在开源许可里（mediar 编辑器的补丁 0006 去掉了）；编进去的 Rust 包见「mediar 编辑器的 Rust 依赖」",
+    "editor": true
+   },
+   "required": "core",
+   "about": "无头编辑器命令行（改片技能、出帧）。这份清单里是 packaging/build.py editor 出的 mediar 编辑器（打了 editor/patches/）",
+   "platforms": {
+    "mac-arm64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-cli/0.20.1-mediar.6/mediar-editor-cli-0.20.1-mediar.6-mac-arm64.tar.gz",
+     "sha256": "5a603e480294b0d3e0d2ac29d944d768e1be11c438fd6e4b913d1a493ff8b6b3",
+     "size": 104163299,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "filmcraft_cli": "bin/filmcraft-cli"
+     }
+    },
+    "mac-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-cli/0.20.1-mediar.6/mediar-editor-cli-0.20.1-mediar.6-mac-x64.tar.gz",
+     "sha256": "81cfe2d45d53f5bec778533f5bcc019a1728510302bbb85a89a756d74f2bf9fe",
+     "size": 104163282,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "filmcraft_cli": "bin/filmcraft-cli"
+     }
+    },
+    "win-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-cli/0.20.1-mediar.6/mediar-editor-cli-0.20.1-mediar.6-win-x64.zip",
+     "sha256": "51f6911f4ff09d5928ba6d575eada1e4d801bee4d62fb13aea470f6d0160a034",
+     "size": 51573092,
+     "unpack": "zip",
+     "root": "",
+     "entries": {
+      "filmcraft_cli": "bin/filmcraft-cli.exe"
+     }
+    }
+   },
+   "mediar_editor": true
+  },
+  {
+   "name": "editor-desktop",
+   "version": "0.20.1-mediar.6",
+   "license": "FilmCraft 的许可（见发布页）",
+   "notice": {
+    "spdx": "MIT OR Apache-2.0",
+    "texts": [
+     "LICENSE-MIT",
+     "LICENSE-APACHE",
+     "NOTICE"
+    ],
+    "source": "https://github.com/storytold/filmcraft/tree/v0.20.1",
+    "obligations": "同 editor-cli",
+    "editor": true
+   },
+   "required": "on_demand",
+   "about": "编辑器桌面版（人接着精修、实时预览）。这份清单里是 packaging/build.py editor 出的 mediar 编辑器（打了 editor/patches/）",
+   "platforms": {
+    "mac-arm64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-desktop/0.20.1-mediar.6/mediar-editor-desktop-0.20.1-mediar.6-mac-arm64.tar.gz",
+     "sha256": "8cb631931586375f64bc4051b1baabdd4a8328de39e232ba5ba0981033d968fb",
+     "size": 121106961,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "mediar_editor": "mediarcut.app/Contents/MacOS/mediarcut"
+     }
+    },
+    "mac-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-desktop/0.20.1-mediar.6/mediar-editor-desktop-0.20.1-mediar.6-mac-x64.tar.gz",
+     "sha256": "9d52d9127ff803860e5aba40bda4e6d77d78d4a00be55121c910152743d5806c",
+     "size": 121107015,
+     "unpack": "tar.gz",
+     "root": "",
+     "entries": {
+      "mediar_editor": "mediarcut.app/Contents/MacOS/mediarcut"
+     }
+    },
+    "win-x64": {
+     "url": "https://mediar.wukonai.cn/downloads/runtime/editor-desktop/0.20.1-mediar.6/mediar-editor-desktop-0.20.1-mediar.6-win-x64.zip",
+     "sha256": "dabeee7034c30ada41338a746faf440a80d5ba5e2ecaf5091a3e92ac21796e55",
+     "size": 60582333,
+     "unpack": "zip",
+     "root": "",
+     "entries": {
+      "mediar_editor": "bin/filmcraft.exe"
+     }
+    }
+   },
+   "mediar_editor": true
+  }
+ ]
+}

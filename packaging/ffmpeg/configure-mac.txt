@@ -1,0 +1,1 @@
+--prefix=/opt/mediar-ffmpeg --disable-autodetect --enable-zlib --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --disable-doc --disable-ffplay --disable-debug --disable-indevs --enable-indev=lavfi --disable-outdevs --extra-cflags=-mmacosx-version-min=11.0 --extra-ldflags=-mmacosx-version-min=11.0

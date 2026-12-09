@@ -1,0 +1,163 @@
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index 3b1a6ba7..921bae56 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -561,6 +561,78 @@ fn is_serif(family: &str) -> bool {
+     (f.contains("serif") && !f.contains("sans")) || f.contains("mincho")
+ }
+ 
++/// mediar: which writing system the Han characters of a paragraph belong to: Japanese when the paragraph has
++/// kana, Chinese otherwise. Han characters shared by both have different glyph shapes in Japanese and
++/// Simplified Chinese fonts, so a Chinese paragraph must not fall back to a Japanese face.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum HanLang {
++    Japanese,
++    Chinese,
++}
++
++/// The [`HanLang`] of `text`.
++pub fn han_lang(text: &str) -> HanLang {
++    if text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}')) {
++        HanLang::Japanese
++    } else {
++        HanLang::Chinese
++    }
++}
++
++/// Han ideographs and the CJK and full-width punctuation set with them.
++fn is_han_or_cjk_punct(c: char) -> bool {
++    matches!(c, '\u{3000}'..='\u{303F}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FF65}'
++        | '\u{20000}'..='\u{2FA1F}')
++}
++
++/// Whether a family is a Chinese face: a craft-fonts face for Simplified or Traditional Chinese, or a
++/// common Chinese system family.
++fn is_chinese_family(family: &str) -> bool {
++    if CRAFT_FONTS.iter().any(|f| f.family.eq_ignore_ascii_case(family) && f.scripts.iter().any(|s| matches!(*s, "Hans" | "Hant" | "Hani"))) {
++        return true;
++    }
++    let f = family.to_ascii_lowercase();
++    f.ends_with(" sc")
++        || f.ends_with(" tc")
++        || f.contains("cjk sc")
++        || f.contains("cjk tc")
++        || f.contains("yahei")
++        || f.contains("pingfang")
++        || f.contains("simhei")
++        || f.contains("simsun")
++        || f.contains("hiragino sans gb")
++}
++
++/// mediar: [`fallback_for`] that keeps the Han characters and CJK punctuation of a Chinese paragraph in a
++/// Chinese face (nearest weight), before the craft-fonts Japanese faces.
++pub fn fallback_for_lang(c: char, prefer: FaceId, lang: HanLang) -> FaceId {
++    if lang == HanLang::Chinese && is_han_or_cjk_punct(c) {
++        let p = face(prefer);
++        if p.has_char(c) {
++            return prefer;
++        }
++        let faces = all_faces();
++        let serif = is_serif(&p.info.family);
++        let mut zh: Vec<&Arc<Face>> = faces.iter().filter(|f| is_chinese_family(&f.info.family)).collect();
++        zh.sort_by_key(|f| (is_serif(&f.info.family) != serif, f.info.italic != p.info.italic, f.info.weight.abs_diff(p.info.weight)));
++        for f in zh {
++            if f.has_char(c) {
++                return f.id;
++            }
++        }
++    }
++    fallback_for(c, prefer)
++}
++
++/// mediar: whether a glyph drawn from `actual` must be emboldened: the primary face `prim` resolved bold text
++/// (a bold face, or a lighter face with `prim_synth`), and the fallback face `actual` is not bold.
++pub fn synth_bold_for(prim: FaceId, prim_synth: bool, actual: FaceId) -> bool {
++    if actual == prim {
++        return prim_synth;
++    }
++    (prim_synth || face(prim).info.weight >= 600) && face(actual).info.weight <= 500
++}
++
+ /// A face that covers `c`, preferring `prefer`; bundled, craft-fonts and already-registered faces
+ /// are searched, in that order.
+ pub fn fallback_for(c: char, prefer: FaceId) -> FaceId {
+@@ -672,6 +744,48 @@ mod tests {
+         assert!(l.glyphs.iter().all(|g| g.id != 0), "{:?}", l.glyphs);
+     }
+ 
++    /// mediar: a paragraph without kana is Chinese: its Han characters (also the ones Japanese shares, whose
++    /// shapes differ) and full-width punctuation come from a Chinese face, at the paragraph's weight
++    /// with synthetic bold when the Chinese face has no bold; a paragraph with kana keeps the Japanese faces.
++    #[test]
++    fn chinese_paragraphs_fall_back_to_a_chinese_face() {
++        assert_eq!(han_lang("这个叫老黄的男人"), HanLang::Chinese);
++        assert_eq!(han_lang("9500亿美元"), HanLang::Chinese);
++        assert_eq!(han_lang("日本語の文字"), HanLang::Japanese);
++        assert_eq!(han_lang("カタカナ"), HanLang::Japanese);
++        if !CRAFT_FONTS.iter().any(|f| f.scripts.contains(&"Hans")) {
++            eprintln!("SKIPPED: built without craft-fonts (set CRAFT_FONTS_DIR to run)");
++            return;
++        }
++        let bold = resolve("Inter", "Bold").face;
++        for c in "这个骨直角说产业链：".chars() {
++            let f = face(fallback_for_lang(c, bold, HanLang::Chinese));
++            assert!(is_chinese_family(&f.info.family) && f.has_char(c), "{c}: {}", f.info.family);
++            assert!(synth_bold_for(bold, false, f.id), "{c}: {} {} is not bold", f.info.family, f.info.style);
++        }
++        let jp = face(fallback_for_lang('骨', bold, HanLang::Japanese));
++        assert!(!is_chinese_family(&jp.info.family), "Japanese text keeps a Japanese face: {}", jp.info.family);
++        // the primary face is untouched: Latin and digits stay in Inter, not emboldened again
++        assert_eq!(fallback_for_lang('9', bold, HanLang::Chinese), bold);
++        assert!(!synth_bold_for(bold, false, bold));
++        // regular text is not emboldened
++        let regular = resolve("Inter", "Regular").face;
++        let zh = fallback_for_lang('这', regular, HanLang::Chinese);
++        assert!(!synth_bold_for(regular, false, zh));
++        // laid out: every Han glyph of a bold Chinese line is a Chinese face drawn emboldened, digits are Inter Bold
++        let st = crate::TextStyle { size: 40.0, style: "Bold".into(), ..Default::default() };
++        let l = crate::layout("一天多出来9500亿", &st, &Default::default());
++        assert!(l.glyphs.iter().all(|g| g.id != 0), "{:?}", l.glyphs);
++        for g in &l.glyphs {
++            let f = face(g.face);
++            if f.info.family == "Inter" {
++                assert!(!g.synth_bold, "Inter Bold digit emboldened again");
++            } else {
++                assert!(is_chinese_family(&f.info.family) && g.synth_bold, "{} {}", f.info.family, g.synth_bold);
++            }
++        }
++    }
++
+     #[test]
+     fn metrics_and_coverage() {
+         let f = face(resolve("Inter", "Regular").face);
+diff --git a/crates/text/src/layout.rs b/crates/text/src/layout.rs
+index e803122f..6522ad67 100644
+--- a/crates/text/src/layout.rs
++++ b/crates/text/src/layout.rs
+@@ -469,6 +469,7 @@ fn paragraph(text: &str, base: usize, sty: &Styles, para: &ParagraphStyle) -> Ve
+ 
+ /// Resolve each character's style, shaped form, face and bidi direction.
+ fn classify_chars(text: &str, base: usize, sty: &Styles, bidi: &BidiInfo) -> Vec<CharInfo> {
++    let lang = fonts::han_lang(text); // mediar: Chinese paragraphs keep Han characters in a Chinese face
+     text.char_indices()
+         .map(|(b, c)| {
+             let si = sty.at(base + b);
+@@ -479,7 +480,7 @@ fn classify_chars(text: &str, base: usize, sty: &Styles, bidi: &BidiInfo) -> Vec
+                 Caps::Small => (c, false),
+             };
+             let pf = sty.prim[si].face;
+-            let face = if sc.is_whitespace() { pf } else { fonts::fallback_for(sc, pf) };
++            let face = if sc.is_whitespace() { pf } else { fonts::fallback_for_lang(sc, pf, lang) };
+             CharInfo { byte: b, ch: c, shaped: sc, face, rtl: bidi.levels[b].is_rtl(), small, style: si }
+         })
+         .collect()
+@@ -615,7 +616,8 @@ impl Para<'_> {
+                         y: -g.dy - st.baseline_shift,
+                         size: g.size,
+                         cluster: self.base + g.cluster,
+-                        synth_bold: pr.synth_bold || st.faux_bold,
++                        // mediar: a regular fallback face under bold text is emboldened too
++                        synth_bold: st.faux_bold || fonts::synth_bold_for(pr.face, pr.synth_bold, g.face),
+                         synth_italic: pr.synth_italic || st.faux_italic,
+                         run: si as u16,
+                     });

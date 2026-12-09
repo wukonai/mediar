@@ -1,0 +1,2 @@
+mediarcut icon and wordmark assets in this directory are licensed under MIT OR Apache-2.0
+(matching the mediarcut source tree, which is based on FilmCraft by the ArtCraft team).

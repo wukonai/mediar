@@ -1,0 +1,6 @@
+# FilmCraft 补丁原样检出，不转换换行：Windows 上的 git 默认把文本文件转成 CRLF，0004 带二进制参考图，
+# 补丁头多了 \r 就报「git diff header lacks filename information」（11-28 CI 实测）
+editor/patches/*.patch -text
+# 运行时安装包的脚本原样打进包：.sh 一律 LF（Windows 上检出也不转），.ps1 带 BOM + CRLF（Windows PowerShell 5.1 靠 BOM 认 UTF-8）
+packaging/runtime/*.sh text eol=lf
+packaging/runtime/*.ps1 -text -whitespace

@@ -1,0 +1,20 @@
+# 我的 Codex 配置
+model = "o5"
+approval_policy = "on-request"
+
+[mcp_servers.docs]   # 文档检索
+command = "npx"
+args = ["-y", "docs-mcp"]
+
+[profiles.fast]
+model = "o5-mini"
+
+# mediar：mediar mcp install --client codex 写的；删掉用 mediar mcp uninstall --client codex
+[mcp_servers.mediar]
+command = "<PYTHON>"
+args = ["-X", "utf8", "-I", "<MEDIAR>/scripts/mediar.py", "mcp"]
+startup_timeout_sec = 60
+tool_timeout_sec = 900
+
+[mcp_servers.mediar.env]
+MEDIAR_HOME = "<TMP>/mediar-home"

@@ -1,0 +1,81 @@
+---
+name: mediar-studio
+description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或 16:9 横屏）：逐词导演按每句口播排画面、出片、审片、局部重渲、做封面、出发布包。创作者要求从头做片、给口播配画面、做封面或出发布包时先读这份。
+---
+
+# mediar 出片：逐词导演
+
+> **用户自带素材**：创作者拖进了视频、录音、文案文件或素材文件夹时，先读技能 `mediar-footage-edit`，第一步调 `prepare_user_footage`。
+
+## 零、三条红线
+
+1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。出片只走 `plan_video` → `create_video`。
+2. **画面跟着口播走，不拿无关素材凑**：画面要的是和这句口播对得上的证据（官网截图、真实数据图、实物照片、录屏、口播视频本身）。缺证据时看 `plan_video` 返回的 `asset_requests` 去找创作者要，或用 `capture_web_evidence` 截官网，不要拿风景、空镜、讲座片段充数。AI 生成的示意图只画比喻、概念和道具（见第四节），不能顶替证据。
+3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`create_video` / `review_video` 返回的审片总览图要看一遍再交付。
+
+## 一、流程
+
+1. **体检口播稿（`check_script`）**：去 AI 味、开头钩子、中段钩子间隔、六平台合规。要改的先和创作者对一遍。
+2. **规划（`plan_video`）**：
+   - 传 `prompt`（创作者的原话，只用来选风格，不上屏）、`script`（口播稿原文）、`title`（要上屏的标题，不给就不上）、`media_inputs`（素材，见下表）。
+   - 风格：创作者点名要某种风格时，先 `list_creator_presets_96(query=...)` 查到 `preset_id`，当 `creator_id` 传；没点名就让 `plan_video` 按素材形态和稿子自己选（结果里 `style_preset_96.why_selected` 写着为什么）。
+   - 口播的时间：给 `words`（逐词时间）或 `srt`；都没有时本机用语音识别转写口播（要装「拆参考视频」扩展 research，文件不上传）。没装或转不了时 `warnings` 里写着原因和怎么装，时间按字数估；不想转写写 `media_inputs.transcribe=false`。
+   - 没有口播稿、也转写不出来时返回 `needs_script=true`：向创作者要稿子，不要自己编内容。
+3. **看节拍表（`beat_sheet`）**：每句口播上了什么画面、锚在哪几个字上、哪张证据绑在哪句。
+   - `confidence=low` 的证据绑定要你核对；`unused_assets` 是没用上的素材（`unused_why` 写着为什么）；`asset_requests` 是缺的素材：`kind=evidence` 的要真材料（`ai_ok=false`），`kind=illustration` 的是可以生成的示意图（第四节）。
+   - 要改就传 `cues` 再规划一次：`{at: 口播里的原话, type: title | keyword | metric | evidence | illustration | cutaway | chapter | none, …}`。证据可以写 `crop` 和 `highlights`（都是占原图的百分比 0–100，box 要落在 crop 里）；长网页截图先看图再写 crop。`cue_mode=merge`（默认）时同一句同类的自动画面让位，`replace` 只用你写的。
+4. **出片（`create_video`）**：把 `draft_spec` 原样交进去。要 AI 配音时在规格上加 `tts`（配置见 `list_providers`），会先配音、再按配音的逐字时间重排画面；创作者自己有录音或口播视频时不配音。出 1080p MP4、可编辑 `.fcproj`、`studio_manifest.json` 和审片总览图。
+5. **验收和小改**：看审片总览图；字幕、某段的 props、时长这类小改用 `rerender_scene`；换稿子、换素材、换风格就改 `cues` 或 `media_inputs` 重新 `plan_video` 再出片。
+6. **封面（`create_cover` / `check_cover`）**：8–12 字有冲突感的主标题，多比例出图，上线前 `check_cover`。
+7. **发布包（`create_publish_pack`）**：3 个候选标题（第一个是主标题）、简介、5–8 个标签，生成工作区 `publish/` 下的「发布包.md」。先修完 `fails` 再重跑；`warns` 里写「以后台为准」的提醒创作者自己核对。只出文字，不登录、不上传、不代发。
+
+## 二、`media_inputs`
+
+| 字段 | 是什么 |
+|---|---|
+| `talking_head` | 口播视频；人不在画面正中时写成 `{path, presenter_x: 脸在画面宽度的哪里（0–1）}` |
+| `voiceover` | 单独录好的配音 |
+| `evidence_images` | 证据图：路径，或 `{img, about: 这张图讲的是谁, title, domain, kind, crop}` |
+| `evidence_urls` | 官网网址，出片时在本机截图 |
+| `screen_recording` | 录屏 |
+| `speaker_a_media` / `speaker_b_media` | 双人对谈的两路机位 |
+| `compare_media_a` / `compare_media_b` | 两个产品对比 |
+| `archival_clips` / `broll_clips` | 和口播对得上的片段 |
+| `words` / `srt` | 口播的逐词时间或字幕；不给时找声音文件旁边同名的 `.words.json` / `.srt` |
+| `transcribe` | `false` 时不转写 |
+| `illustrations` | 示意图：`generate_illustrations` 结果里的 `illustrations` 原样放进来（`{img, subject, at}`），念到 `at` 时出 |
+
+素材只在本机量（比例、时长），文件不上传。
+
+## 三、原语（`FE_12`–`FE_21`）
+
+规划会从这十种里选一种，按口播逐句往里填画面，不用你手挑：
+
+- `FE_12_evidence_over_presenter`：横屏真人口播，证据图、数据卡、关键词按口播浮出，主讲缩成边上的小圆窗；
+- `FE_13_vertical_shell_presenter`：竖屏口播外壳，常驻标题和章节条；
+- `FE_14_whiteboard_progressive`：知识白板 / 黑板，一步步写出来；
+- `FE_15_meme_essay_stream`：纯配音、黑底大字硬切的锐评，证据盖章；
+- `FE_16_cinema_letterbox_commentary`：宽银幕黑边的影视解说；
+- `FE_17_screen_demo_zoom`：录屏多点放大、光标波纹、快捷键提示；
+- `FE_18_product_spec_compare`：双品对比、跑分柱状图、参数面板；
+- `FE_19_tactics_telestrator`：赛事定格画线、战术板；
+- `FE_20_dual_speaker_podcast`：双机位 / 双声道对谈，说话的人高亮；
+- `FE_21_cinematic_vlog_coach`：跟练清单和倒计时、竖排题签、旅行遥测。
+
+## 四、示意图（AI 生成，按张收费）
+
+- **只画说法**：口播打比方（「就像一座护城河」）、讲抽象的概念、需要一个道具或氛围的地方可以放示意图。截图、数据图、表格、文件、新闻、标志、实物照片、真人一律不画（生成前云端会核对，越界的整批不生成、不花钱），这些要真材料。
+- **从哪来**：`plan_video` 在口播打比方、附近又没有别的画面的句子建议一张（`asset_requests` 里 `kind=illustration`）；你也可以在 `cues` 里写 `{type: "illustration", at, subject}`。
+- **先报价、创作者同意了才生成**：把那几条直接交给 `generate_illustrations(items=…)`。第一次调只报价，报 `[cost_confirm_required]`（几张、每张多少、从 mediar 钱包还是创作者自己的生图服务扣）：把这段原样告诉创作者，他同意了再调一次，`items` 不变、加 `accept_quote`（报价里给的编号，30 分钟内有效）。不替创作者同意；他不同意就不生成，那几句照常不放示意图。
+- **生成以后**：结果里的 `illustrations` 原样放进 `media_inputs.illustrations`，口播稿和 `cues` 不变，再 `plan_video` 一次。同一段有证据或实拍时示意图让给真材料；生成的图不能放进 `evidence_images` 当证据。
+- 图上不加任何标识；成片里有 AI 生成的画面，发布时由创作者自己在平台上声明。
+
+## 五、配音、数字人和花费
+
+- 配音、数字人不写死厂商和音色：先 `list_providers` 看现在用哪个（单次参数 → `MEDIAR_HOME/providers.json` → 宿主托管 → 本机直通），要存就 `configure_providers`。key 只向创作者要，不自己编。
+- 调过付费服务（配音、数字人、示意图）的结果里有 `cost`：做完把 `cost.text` 如实告诉创作者；有 `cost.hint` 时问创作者这个服务的单价，写进 `configure_providers`，不自己编价格。报错说「已经调过付费服务」时也要告诉创作者这一步没做完但已经花了钱。
+
+## 六、输出目录
+
+- 不给 `out_dir` / `out_path` 时放进 mediar 工作区（`MEDIAR_WORKSPACE`，默认 `~/Mediar`）按种类分的新目录（`videos/`、`covers/`、`audio/`、`avatar/`、`media/`、`publish/`），不覆盖以前的作品；做完把结果里的路径告诉创作者。创作者指定了路径就按指定的传。
+- 出的 `.fcproj` 可以用 `open_project` 在 mediar 编辑器里打开接着改；改工程里的图层、关键帧和字幕轨时照技能 `mediar-workflow`。

@@ -1,0 +1,398 @@
+{
+ "schema": "mediar.research-ext/1",
+ "doc": "packaging/research_lock.py 生成，别手改；studio/extensions.py 照它装「拆参考视频」扩展",
+ "python": "3.12",
+ "sources": {
+  "pypi": "https://files.pythonhosted.org",
+  "hf": "https://huggingface.co"
+ },
+ "skipped": {
+  "av": "faster-whisper 只在 decode_audio 里用 PyAV 解音频文件；dissect 把 mediar 的 ffmpeg 解好的 16 kHz 音频直接交给它。PyAV 的 wheel 带编进 x264、x265 的 GPL 版 FFmpeg，不装（launch.py 放占位模块）",
+  "huggingface-hub": "faster-whisper 只在按名字下模型时用、tokenizers 只在 from_pretrained 里用；扩展按清单下好模型、按目录加载（launch.py 放占位模块）",
+  "coloredlogs": "onnxruntime 1.19.2 写了要，跑 Silero VAD 用不到（import 时不加载）",
+  "flatbuffers": "同上",
+  "packaging": "同上",
+  "protobuf": "同上",
+  "sympy": "同上"
+ },
+ "platforms": {
+  "win-x64": {
+   "wheels": [
+    {
+     "name": "faster-whisper",
+     "version": "1.2.1",
+     "file": "faster_whisper-1.2.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl",
+     "sha256": "79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7",
+     "size": 1118909,
+     "license": "MIT"
+    },
+    {
+     "name": "ctranslate2",
+     "version": "4.9.1",
+     "file": "ctranslate2-4.9.1-cp312-cp312-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/b0/d5/2c4ce0e6fc0203d64009aaa4b58ca6da877597d42d1c16054082735bba1f/ctranslate2-4.9.1-cp312-cp312-win_amd64.whl",
+     "sha256": "627aeb62a3a5a27266f9ebae820189c12eea8db713c8c202ea331c9ec47effcf",
+     "size": 23105665,
+     "license": "MIT"
+    },
+    {
+     "name": "pyyaml",
+     "version": "6.0.4",
+     "file": "pyyaml-6.0.4-cp312-cp312-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/a3/95/307a6ceafbad9a08300743d19329c31726224e583e05c4fe5358522ba283/pyyaml-6.0.4-cp312-cp312-win_amd64.whl",
+     "sha256": "131d11bd9b60d705a6388366d77ed67850995a4d2be85fe149785a257c17e531",
+     "size": 154452,
+     "license": "MIT"
+    },
+    {
+     "name": "tokenizers",
+     "version": "0.23.3",
+     "file": "tokenizers-0.23.3-cp310-abi3-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/d1/6c/24f074c9a0efb98e61b20aafe6b2641922d5db24e447d5d6daffd9e17555/tokenizers-0.23.3-cp310-abi3-win_amd64.whl",
+     "sha256": "1f0823bb00c5fdc98e487354d54dd55a03848d61a1a0bf29a68c77f24f3b26c3",
+     "size": 2872101,
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "onnxruntime",
+     "version": "1.19.2",
+     "file": "onnxruntime-1.19.2-cp312-cp312-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/44/c0/59768846533786a82cafb38d8d2f900ad666bc91f0ae634774d286fa3c47/onnxruntime-1.19.2-cp312-cp312-win_amd64.whl",
+     "sha256": "190103273ea4507638ffc31d66a980594b237874b65379e273125150eb044857",
+     "size": 11086411,
+     "license": "MIT"
+    },
+    {
+     "name": "numpy",
+     "version": "2.5.5",
+     "file": "numpy-2.5.5-cp312-cp312-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/d1/71/b1ce51834c21020d189332979d38ba7350eb6cd7ca8c8ec424a663b0ca6f/numpy-2.5.5-cp312-cp312-win_amd64.whl",
+     "sha256": "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30",
+     "size": 12580189,
+     "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+     "name": "pillow",
+     "version": "13.0.0",
+     "file": "pillow-13.0.0-cp312-cp312-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/pillow-13.0.0-cp312-cp312-win_amd64.whl",
+     "sha256": "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b",
+     "size": 7272166,
+     "license": "MIT-CMU"
+    },
+    {
+     "name": "tqdm",
+     "version": "4.70.1",
+     "file": "tqdm-4.70.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl",
+     "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+     "size": 80199,
+     "license": "MPL-2.0 AND MIT"
+    },
+    {
+     "name": "colorama",
+     "version": "0.4.6",
+     "file": "colorama-0.4.6-py2.py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl",
+     "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+     "size": 25335,
+     "license": "BSD-3-Clause"
+    }
+   ],
+   "size": 60217326,
+   "vc_runtime": {
+    "name": "msvc-runtime",
+    "version": "14.44.35112",
+    "file": "msvc_runtime-14.44.35112-cp312-cp312-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/21/3b/134d04268ab8e35853cd007582076429b45d60d6abb1036d159be9c50342/msvc_runtime-14.44.35112-cp312-cp312-win_amd64.whl",
+    "sha256": "32f9c706009e16ccc319d6947ce3bffe20e5192bee52b18cf48313f9e7bedfbe",
+    "size": 1921899,
+    "license": "微软 Visual C++ 可再发行文件（Visual Studio 2022 的 Distributable Code 条款：只许原样随程序分发；分发方要有 Visual Studio 的有效许可）",
+    "files": [
+     {
+      "name": "msvcp140.dll",
+      "member": "msvc_runtime-14.44.35112.data/data/msvcp140.dll",
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "size": 557728,
+      "version": "14.44.35211.0"
+     },
+     {
+      "name": "msvcp140_1.dll",
+      "member": "msvc_runtime-14.44.35112.data/data/msvcp140_1.dll",
+      "sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d",
+      "size": 35952,
+      "version": "14.44.35211.0"
+     }
+    ]
+   }
+  },
+  "mac-arm64": {
+   "wheels": [
+    {
+     "name": "faster-whisper",
+     "version": "1.2.1",
+     "file": "faster_whisper-1.2.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl",
+     "sha256": "79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7",
+     "size": 1118909,
+     "license": "MIT"
+    },
+    {
+     "name": "ctranslate2",
+     "version": "4.9.1",
+     "file": "ctranslate2-4.9.1-cp312-cp312-macosx_11_0_arm64.whl",
+     "url": "https://files.pythonhosted.org/packages/08/a7/58ab1bafeb495c352bc5fab3b54d3840e8a3ad49af0dc3c04bb731b892de/ctranslate2-4.9.1-cp312-cp312-macosx_11_0_arm64.whl",
+     "sha256": "33e2d554c63d5500349490e8afca546933ec9fb821e79af084209667d080d579",
+     "size": 1662991,
+     "license": "MIT"
+    },
+    {
+     "name": "pyyaml",
+     "version": "6.0.4",
+     "file": "pyyaml-6.0.4-cp312-cp312-macosx_11_0_arm64.whl",
+     "url": "https://files.pythonhosted.org/packages/c7/30/efaabf2d135d11f32cbd4752f3b7df0d592894ee3ca252bbba013a7d5891/pyyaml-6.0.4-cp312-cp312-macosx_11_0_arm64.whl",
+     "sha256": "4d30c2f186612bd2f9f07c08a4c96721af59cfc8da3ec7cb27dfa2834e8bb019",
+     "size": 179510,
+     "license": "MIT"
+    },
+    {
+     "name": "tokenizers",
+     "version": "0.23.3",
+     "file": "tokenizers-0.23.3-cp310-abi3-macosx_11_0_arm64.whl",
+     "url": "https://files.pythonhosted.org/packages/b2/72/01e49f032bb346e5aaf06c10c74fe8aeec847173adbadd66eb7c53054bf2/tokenizers-0.23.3-cp310-abi3-macosx_11_0_arm64.whl",
+     "sha256": "68649e97d5b43c44c031d8d848874a6eecae8f8fe40ea989aa777a5a83aca716",
+     "size": 3101381,
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "onnxruntime",
+     "version": "1.19.2",
+     "file": "onnxruntime-1.19.2-cp312-cp312-macosx_11_0_universal2.whl",
+     "url": "https://files.pythonhosted.org/packages/f2/a5/2a02687a88fc8a2507bef65876c90e96b9f8de5ba1f810acbf67c140fc67/onnxruntime-1.19.2-cp312-cp312-macosx_11_0_universal2.whl",
+     "sha256": "68e7051bef9cfefcbb858d2d2646536829894d72a4130c24019219442b1dd2ed",
+     "size": 16790434,
+     "license": "MIT"
+    },
+    {
+     "name": "numpy",
+     "version": "2.5.5",
+     "file": "numpy-2.5.5-cp312-cp312-macosx_11_0_arm64.whl",
+     "url": "https://files.pythonhosted.org/packages/5c/f4/06db317e93dd6d618786004c1761214b113832bb77294c8513776956702a/numpy-2.5.5-cp312-cp312-macosx_11_0_arm64.whl",
+     "sha256": "b96e9ee49ccbdb5676359f852a4497f7a9c5df6c377d8877f5330d6fd3ff42e4",
+     "size": 10749920,
+     "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+     "name": "pillow",
+     "version": "13.0.0",
+     "file": "pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+     "url": "https://files.pythonhosted.org/packages/39/4b/f2ed53d83aa44ac19599ac0a54897f867fafb95f406980d1e24083f8cbe3/pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+     "sha256": "fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52",
+     "size": 4852329,
+     "license": "MIT-CMU"
+    },
+    {
+     "name": "tqdm",
+     "version": "4.70.1",
+     "file": "tqdm-4.70.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl",
+     "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+     "size": 80199,
+     "license": "MPL-2.0 AND MIT"
+    }
+   ],
+   "size": 38535673,
+   "min_macos": "11.0"
+  },
+  "mac-x64": {
+   "wheels": [
+    {
+     "name": "faster-whisper",
+     "version": "1.2.1",
+     "file": "faster_whisper-1.2.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl",
+     "sha256": "79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7",
+     "size": 1118909,
+     "license": "MIT"
+    },
+    {
+     "name": "ctranslate2",
+     "version": "4.9.1",
+     "file": "ctranslate2-4.9.1-cp312-cp312-macosx_11_0_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/33/1e/998800bbb7f7037f289dd1458d2a5cdacb436243d3194677d6a1a57fcab3/ctranslate2-4.9.1-cp312-cp312-macosx_11_0_x86_64.whl",
+     "sha256": "ab6ee1d6c0d35ed51c2497babfd431b574c0b71a38a526868acd3fe584c47ca5",
+     "size": 12195639,
+     "license": "MIT"
+    },
+    {
+     "name": "pyyaml",
+     "version": "6.0.4",
+     "file": "pyyaml-6.0.4-cp312-cp312-macosx_10_15_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/86/df/5aec8a8c65e4c11fab31b55d53029d8013e5ccfcf409c20f8175e3e267c7/pyyaml-6.0.4-cp312-cp312-macosx_10_15_x86_64.whl",
+     "sha256": "1088ad740f50c13178dad16fbc2fa1f634c791d42c7009fdb390e38e5b90b788",
+     "size": 187835,
+     "license": "MIT"
+    },
+    {
+     "name": "tokenizers",
+     "version": "0.23.3",
+     "file": "tokenizers-0.23.3-cp310-abi3-macosx_10_12_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/aa/2e/4ce5b9716f26e526eff6b0502ebed4ea8d7161f03b3c77617c9f25528e97/tokenizers-0.23.3-cp310-abi3-macosx_10_12_x86_64.whl",
+     "sha256": "9d2b5c97daf61688c2ad1803ca851800feaba50fb68d5821779e9ea5880d968c",
+     "size": 3148800,
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "onnxruntime",
+     "version": "1.19.2",
+     "file": "onnxruntime-1.19.2-cp312-cp312-macosx_11_0_universal2.whl",
+     "url": "https://files.pythonhosted.org/packages/f2/a5/2a02687a88fc8a2507bef65876c90e96b9f8de5ba1f810acbf67c140fc67/onnxruntime-1.19.2-cp312-cp312-macosx_11_0_universal2.whl",
+     "sha256": "68e7051bef9cfefcbb858d2d2646536829894d72a4130c24019219442b1dd2ed",
+     "size": 16790434,
+     "license": "MIT"
+    },
+    {
+     "name": "numpy",
+     "version": "2.5.5",
+     "file": "numpy-2.5.5-cp312-cp312-macosx_10_13_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/20/74/5b99f425938870958d43dc9f7b17c684e793ce47ec46b7885cdc7acea285/numpy-2.5.5-cp312-cp312-macosx_10_13_x86_64.whl",
+     "sha256": "7da9a248f149cfbb220c6da964a59c8d051d516704f7758acfb81eb382a05d97",
+     "size": 14750374,
+     "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+     "name": "pillow",
+     "version": "13.0.0",
+     "file": "pillow-13.0.0-cp312-cp312-macosx_10_13_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/7a/b8/58d79332229482eb0d27c82973850808c19d37e5bdc14443d3417bd373f5/pillow-13.0.0-cp312-cp312-macosx_10_13_x86_64.whl",
+     "sha256": "67c8d44ad89fa7eb88de5d6ef6199b1e03dd24974f85a67639fc8badb801fe79",
+     "size": 5568643,
+     "license": "MIT-CMU"
+    },
+    {
+     "name": "tqdm",
+     "version": "4.70.1",
+     "file": "tqdm-4.70.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl",
+     "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+     "size": 80199,
+     "license": "MPL-2.0 AND MIT"
+    }
+   ],
+   "size": 53840833,
+   "min_macos": "11.0"
+  },
+  "linux-x64": {
+   "wheels": [
+    {
+     "name": "faster-whisper",
+     "version": "1.2.1",
+     "file": "faster_whisper-1.2.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl",
+     "sha256": "79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7",
+     "size": 1118909,
+     "license": "MIT"
+    },
+    {
+     "name": "ctranslate2",
+     "version": "4.9.1",
+     "file": "ctranslate2-4.9.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/2d/5c/62a25fc213679137a4ae8471c823f1c1643a7c79221d0d8f51a579e9ed34/ctranslate2-4.9.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "sha256": "18fe1f6a241265b1269ad087f613d7b0fc0d8aac44b3e6eeb36285339918e336",
+     "size": 28286650,
+     "license": "MIT"
+    },
+    {
+     "name": "pyyaml",
+     "version": "6.0.4",
+     "file": "pyyaml-6.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/94/80/1d27f7084b983b7cfd1fb35e65a38276d9eddfdcdabc0922bb26cf9521bc/pyyaml-6.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+     "sha256": "93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0",
+     "size": 849249,
+     "license": "MIT"
+    },
+    {
+     "name": "tokenizers",
+     "version": "0.23.3",
+     "file": "tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/3a/40/6706b82693715581457c6d5423eaa7faae576bb0526c5738a57085eb4449/tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+     "sha256": "376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87",
+     "size": 3396193,
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "onnxruntime",
+     "version": "1.19.2",
+     "file": "onnxruntime-1.19.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/b2/92/3574f6836f33b1b25f272293e72538c38451b12c2d9aa08630bb6bc0f057/onnxruntime-1.19.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "sha256": "477b93df4db467e9cbf34051662a4b27c18e131fa1836e05974eae0d6e4cf29b",
+     "size": 13175054,
+     "license": "MIT"
+    },
+    {
+     "name": "numpy",
+     "version": "2.5.5",
+     "file": "numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/99/61/522b973ba38987b22a4a71beaed2ea6ac9fd4f687baaa2bc9a45100625e0/numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "sha256": "704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507",
+     "size": 15720599,
+     "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+     "name": "pillow",
+     "version": "13.0.0",
+     "file": "pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "url": "https://files.pythonhosted.org/packages/e6/99/fdf65cc539e266ab93546c261bdf98411fe165c6e4e13f9dbf597097192b/pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "sha256": "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca",
+     "size": 7144542,
+     "license": "MIT-CMU"
+    },
+    {
+     "name": "tqdm",
+     "version": "4.70.1",
+     "file": "tqdm-4.70.1-py3-none-any.whl",
+     "url": "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl",
+     "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+     "size": 80199,
+     "license": "MPL-2.0 AND MIT"
+    }
+   ],
+   "size": 69771395,
+   "note": "开发和 CI 用（发行版没有 Linux）"
+  }
+ },
+ "model": {
+  "name": "whisper-small",
+  "repo": "Systran/faster-whisper-small",
+  "revision": "536b0662742c02347bc0e980a01041f333bce120",
+  "license": "MIT",
+  "files": [
+   {
+    "path": "config.json",
+    "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/config.json",
+    "sha256": "b55496ac7940a7ae47d2c01eab40edfd8701feec1229d9cce3b40014383fb828",
+    "size": 2370
+   },
+   {
+    "path": "model.bin",
+    "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/model.bin",
+    "sha256": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671",
+    "size": 483546902
+   },
+   {
+    "path": "tokenizer.json",
+    "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/tokenizer.json",
+    "sha256": "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab",
+    "size": 2203239
+   },
+   {
+    "path": "vocabulary.txt",
+    "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/vocabulary.txt",
+    "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
+    "size": 459861
+   }
+  ],
+  "size": 486212372
+ }
+}

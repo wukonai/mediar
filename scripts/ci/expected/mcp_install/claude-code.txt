@@ -1,0 +1,29 @@
+{
+  "numStartups": 12,
+  "theme": "dark",
+  "projects": {
+    "/work/a": {
+      "allowedTools": []
+    }
+  },
+  "mcpServers": {
+    "github": {
+      "type": "http",
+      "url": "https://example.invalid/mcp"
+    },
+    "mediar": {
+      "type": "stdio",
+      "command": "<PYTHON>",
+      "args": [
+        "-X",
+        "utf8",
+        "-I",
+        "<MEDIAR>/scripts/mediar.py",
+        "mcp"
+      ],
+      "env": {
+        "MEDIAR_HOME": "<TMP>/mediar-home"
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+ "_说明": "只按 MIT 发布、包里没带许可文件、Cargo.toml 又没写 authors 的 Rust 包：MIT 原文的版权行按上游仓库许可文件里写的填（packaging/notices.py 按包的 repository 对）。每条写明从哪个文件抄的、哪天核的。",
+ "https://github.com/madsmtm/objc2": {"holder": "Mads Marquart", "from": "https://github.com/madsmtm/objc2/blob/main/LICENSE-MIT.txt", "checked": "2026-12-02"},
+ "https://github.com/wravery/webview2-rs": {"holder": "2021 Bill Avery", "from": "https://github.com/wravery/webview2-rs/blob/main/LICENSE", "checked": "2026-12-02"}
+}

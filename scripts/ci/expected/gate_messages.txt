@@ -1,0 +1,38 @@
+## 没连接账号（编辑器里的 MCP）
+[login_required] 这个功能要先连接 mediar 账号，只要连一次：我给你一个网址和验证码，你在浏览器里登录或注册，核对验证码一样后点确认。（也可以在终端里运行 mediar auth login 连接。） 下一步：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。
+
+## 没连接账号（贾维斯里）
+[login_required] 这个功能要先连接 mediar 账号，只要连一次：我给你一个网址和验证码，你在浏览器里登录或注册，核对验证码一样后点确认。 下一步：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。
+
+## 登录失效（在账号中心退出了这一处）
+[login_required] mediar 账号「carol」在这台机器上的登录失效了（可能在账号中心退出了这一处，或者很久没用），要重新连接一次。 下一步：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。
+
+## 服务器身份对不上
+[hub_unreachable] 这台机器连的 mediar 服务器和上次登录时的身份对不上，为了安全先不放行。请确认服务器地址没有被改过；如果是管理员换了服务器，要管理员告诉你怎么处理。 下一步：把这句话转告用户，不要自己断开或重连账号；用户确认地址没问题后再重做。
+
+## 套餐不含这种用法（独立版 App 用 MCP 订阅）
+[no_active_entitlement] 你现在的套餐是「MCP 订阅版」，在 mediar 独立版 App 里用不了。在账号中心换成能在这里用的套餐（比如独立完整版）后再说一遍刚才的要求。 下一步：调 mediar_account(action="account_center") 拿一个 2 分钟内有效的免登录链接交给用户（或者让用户直接打开 https://hub.example.com/account 自己登录）；用户说开通好了以后重做被拒的这一步，不用重新连接。
+
+## 没有订阅（续租被拒）
+[no_active_entitlement] mediar 账号「carol」还没有有效的订阅（或者订阅到期了），这个功能要订阅后才能用。我给你一个账号中心的链接，在那里开通，开通后跟我说一声。 下一步：调 mediar_account(action="account_center") 拿一个 2 分钟内有效的免登录链接交给用户（或者让用户直接打开 https://hub.example.com/account 自己登录）；用户说开通好了以后重做被拒的这一步，不用重新连接。
+
+## 离线太久（租约过了宽限期，连不上 Hub）
+[lease_expired] mediar 离线用得太久了，要联网确认一次订阅。联网后再说一遍刚才的要求就行。 下一步：等用户说联网了再重做这一步，会自动续授权；不用重新连接账号。
+
+## 连不上 Hub（本机还没有租约）
+[hub_unreachable] 连不上 mediar 服务器，没法确认你的订阅。检查一下网络，过一会儿再说一遍刚才的要求。 下一步：等一会儿重做这一步；一直不行就调 mediar_account(action="status") 看服务器地址（现在是 https://hub.example.com）对不对。
+
+## Hub 报别的错（比如限流）
+[hub_unreachable] mediar 服务器这会儿没给授权，过一会儿再说一遍刚才的要求。 下一步：等一会儿重做这一步（服务器说：请求太频繁，稍后再试）。
+
+## 这台设备被挤下线（同一账号设备满了）
+[login_required] 这台电脑上的 mediar 账号「carol」被下线了：同一个账号同时能用的设备数有上限（默认 3 台），别的设备登录后这台最久没用（或者在账号中心把它移除了）。重新连接一次就能接着用（设备满了的话，另外几台里最久没用的那台会被挤下去）。 下一步：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。
+
+## 会话是从别的电脑拷来的
+[login_required] 这台电脑上的 mediar 登录「carol」是从别的电脑拷过来的，不能直接用，要在这台电脑上重新连接一次。（也可以在终端里运行 mediar auth login 连接。） 下一步：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。
+
+## 刚续过、还是没有能用的订阅
+[no_active_entitlement] mediar 账号「carol」现在没有能用的订阅，这个功能要订阅后才能用。我给你一个账号中心的链接，在那里看看订阅状态或者开通。 下一步：调 mediar_account(action="account_center") 拿一个 2 分钟内有效的免登录链接交给用户（或者让用户直接打开 https://hub.example.com/account 自己登录）；用户说开通好了以后重做被拒的这一步，不用重新连接。
+
+## 本机授权文件对不上（签名不对）
+[login_required] 这台机器上的 mediar 授权文件对不上（可能被改过或者损坏了），要重新连接一次账号。 下一步：先调 mediar_account(action="disconnect")，再按连接的步骤：调 mediar_account(action="connect") 拿网址和验证码交给用户，再 mediar_account(action="wait") 等用户确认；连好后重做被拒的这一步。

@@ -1,0 +1,1158 @@
+"""逐词导演原语的本机渲染（`studio/engines/footage_edit.py`）。
+
+plan_video 排好的一条规格只有一个场景，template_id 是 FE_12–FE_21 之一：口播 / 配音 / 录屏 / 双机位这些
+真素材由 ffmpeg 剪成底片，字、证据窗、数据卡、字幕由无头 Chrome 画成透明层（`footage_hud.html`，按单次任务从云端取），
+两层合成一条 1080p 片段。另留口播紧剪要用的静音检测（`prepare_user_footage` 用）。
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from studio import CHROME_HTML_RENDERER, TEMPLATES_CLOUD_ROOT, brain_client, ffmpeg_compat
+from studio.color.presets import COLOR_GRADES
+from studio.local_render_server import EphemeralRenderServer
+
+FOOTAGE_HUD_HTML = TEMPLATES_CLOUD_ROOT / "engine_fe" / "footage_hud.html"
+_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _detect_silences(video_path: Path, noise_db: float = -32.0, min_dur_s: float = 0.22) -> List[Tuple[float, float]]:
+    r = ffmpeg_compat.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostats",
+            "-i", str(video_path),
+            "-af", f"silencedetect=noise={noise_db}dB:d={min_dur_s:.3f}",
+            "-vn", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    txt = r.stderr or ""
+    starts = [float(x) for x in re.findall(r"silence_start:\s*(\d+(?:\.\d+)?)", txt)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*(\d+(?:\.\d+)?)", txt)]
+    out: List[Tuple[float, float]] = []
+    for i, st in enumerate(starts):
+        en = ends[i] if i < len(ends) else st + min_dur_s
+        if en > st:
+            out.append((st, en))
+    return out
+
+
+def _build_kept_speech_segments(
+    total_dur: float,
+    silences: List[Tuple[float, float]],
+    *,
+    keep_pad_s: float = 0.055,
+    min_seg_s: float = 0.45,
+) -> List[Tuple[float, float]]:
+    """Turn detected long pauses into tight-cut kept intervals (~110ms residual breathing gap)."""
+    if not silences:
+        return [(0.0, total_dur)]
+    segs: List[Tuple[float, float]] = []
+    cur = 0.0
+    for st, en in silences:
+        seg_end = min(total_dur, st + keep_pad_s)
+        if seg_end - cur >= min_seg_s:
+            segs.append((round(cur, 3), round(seg_end, 3)))
+        cur = max(seg_end, en - keep_pad_s)
+    if total_dur - cur >= min_seg_s:
+        segs.append((round(cur, 3), round(total_dur, 3)))
+    return segs or [(0.0, total_dur)]
+
+
+def _prepare_clean_clip(
+    src_path: Path,
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    duration_s: float,
+    start_s: float = 0.0,
+    fps: int = 30,
+    grade_id: str = "documentary_dark",
+    push_pct_per_s: float = 1.6,
+    scale_factor: float = 1.0,
+    focus_xy: Tuple[float, float] = (0.5, 0.45),
+    vignette: bool = True,
+    exact_frames: Optional[int] = None,
+) -> Path:
+    """Normalize any real HD video or photo into exact WxH @ fps with optional punch-in crop & smooth push.
+
+    ``exact_frames``：这一段要正好这么多帧（要一段段拼起来、切点得落在计划的那一帧上的调用方给它）。
+    只按秒截（``-t`` 写到毫秒）时，帧数除以帧率不是整毫秒的段会多出一帧（20 帧 = 0.6667 秒写成 0.667），
+    拼起来以后后面每一段都晚一帧，段越多晚得越多。
+    """
+    src = Path(src_path).resolve()
+    out = Path(out_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    is_img = src.suffix.lower() in _IMG_EXTS
+    g = None if grade_id == "none" else (COLOR_GRADES.get(grade_id) or COLOR_GRADES["documentary_dark"])
+    frames = max(1, int(exact_frames)) if exact_frames is not None else max(1, int(round(duration_s * fps)))
+    fx, fy = max(0.15, min(0.85, focus_xy[0])), max(0.15, min(0.85, focus_xy[1]))
+
+    # Base scale incorporates punch-in scale_factor + smooth push headroom
+    extra_push = min(0.14, abs(push_pct_per_s) / 100.0 * duration_s)
+    total_zoom = max(1.0, scale_factor) * (1.0 + extra_push)
+    sw = int(round(width * total_zoom / 2)) * 2
+    sh = int(round(height * total_zoom / 2)) * 2
+    base_w = int(round(width * max(1.0, scale_factor) / 2)) * 2
+    base_h = int(round(height * max(1.0, scale_factor) / 2)) * 2
+
+    parts = [
+        # 按帧数截的段从第 0 帧起就要有画面：入点落在源片两帧之间时，补上开头那一帧
+        f"fps={fps}:start_time=0" if exact_frames is not None else f"fps={fps}",
+        f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
+        f"crop={sw}:{sh}",
+    ]
+    if extra_push > 0.005:
+        if push_pct_per_s >= 0:
+            cw = f"round({sw}-({sw}-{width})*min(1,n/{frames}))"
+            ch = f"round({sh}-({sh}-{height})*min(1,n/{frames}))"
+        else:
+            cw = f"round({width}+({sw}-{width})*min(1,n/{frames}))"
+            ch = f"round({height}+({sh}-{height})*min(1,n/{frames}))"
+        cx = f"round(max(0,min(iw-ow,iw*{fx:.3f}-ow/2)))"
+        cy = f"round(max(0,min(ih-oh,ih*{fy:.3f}-oh/2)))"
+        parts.append(f"crop=w='{cw}':h='{ch}':x='{cx}':y='{cy}'")
+    else:
+        cx = f"round(max(0,min(iw-{width},iw*{fx:.3f}-{width}/2)))"
+        cy = f"round(max(0,min(ih-{height},ih*{fy:.3f}-{height}/2)))"
+        parts.append(f"crop=w={width}:h={height}:x='{cx}':y='{cy}'")
+
+    parts.append(f"scale={width}:{height}:flags=lanczos")
+    parts.append("setsar=1")
+    if g is not None:
+        parts.append(g["grade"])
+        if vignette:
+            parts.append(g["vignette"])
+    parts.append("format=yuv420p")
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if is_img:
+        cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(src)]
+    else:
+        cmd += ["-stream_loop", "-1", "-ss", f"{max(0.0, start_s):.3f}", "-i", str(src)]
+    cmd += [
+        *(["-frames:v", str(frames)] if exact_frames is not None else ["-t", f"{duration_s:.3f}"]),
+        "-vf", ",".join(parts),
+        "-an",
+        "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+        "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+        str(out),
+    ]
+    ffmpeg_compat.run(cmd, check=True)
+    return out
+
+
+def _fe12_segments(p: Dict[str, Any], dur: float, fps: int) -> List[Dict[str, Any]]:
+    """FE_12 的镜头表 → 一段一段的出片指令（起止都落在帧上，口型才不会一段段漂）。
+
+    新规格给 ``shots``（每个镜头自己的景别 ``scale``、取景中心 ``focus_xy``、推拉 ``push``）和可选的
+    ``cutaways``（这一段整屏换成别的片段，声音不断）；旧规格只有 ``cut_times_s``，隔一个镜头推一档。
+    """
+    def snap(t: float) -> float:
+        return round(max(0.0, min(dur, float(t))) * fps) / fps
+
+    presenter_x = float(p.get("presenter_x") or 0.5)
+    rows: List[Dict[str, Any]] = []
+    shots = sorted((s for s in (p.get("shots") or []) if isinstance(s, dict)), key=lambda s: float(s.get("t0", 0.0)))
+    if shots:
+        for k, sh in enumerate(shots):
+            t0 = 0.0 if k == 0 else snap(sh.get("t0", 0.0))
+            if rows and t0 - rows[-1]["t0"] < 0.3:
+                # 两刀挨得太近：后一刀不要。后一刀是换版式（主讲缩成圆窗）的例外：留它，前一刀让掉
+                if sh.get("layout") != "pip" or rows[-1].get("pip"):
+                    continue
+                t0 = rows.pop()["t0"] if len(rows) == 1 else t0
+                if rows and t0 - rows[-1]["t0"] < 0.3:
+                    rows.pop()
+            fxy = sh.get("focus_xy") or (0.5, 0.42)
+            row = {
+                "t0": t0,
+                "scale": max(1.0, float(sh.get("scale") or 1.0)),
+                "focus": (float(fxy[0]) + (presenter_x - 0.5), float(fxy[1])),
+                "push": float(sh.get("push") or 0.0),
+            }
+            pip = sh.get("pip") if sh.get("layout") == "pip" else None
+            if isinstance(pip, dict) and all(isinstance(pip.get(k), (int, float)) for k in ("x", "y", "d")):
+                row["pip"] = {k: float(pip[k]) for k in ("x", "y", "d")}
+                row["backdrop"] = dict(sh.get("backdrop") or {})
+                row["push"] = 0.0
+            rows.append(row)
+    else:
+        punch = float(p.get("punch_scale") or 1.08)
+        cuts = sorted({snap(t) for t in (p.get("cut_times_s") or []) if 0.0 < float(t) < dur - 0.5})
+        for k, t0 in enumerate([0.0, *cuts]):
+            rows.append({"t0": t0, "scale": punch if k % 2 == 1 else 1.0, "focus": (0.5, 0.42), "push": 0.45 if k % 2 == 0 else 0.0})
+    if rows and dur - rows[-1]["t0"] < 0.3 and len(rows) > 1:
+        rows.pop()
+
+    cutaways = []
+    for c in sorted((c for c in (p.get("cutaways") or []) if isinstance(c, dict) and c.get("src")), key=lambda c: float(c.get("t0", 0.0))):
+        c0, c1 = snap(c.get("t0", 0.0)), snap(c.get("t1", dur))
+        if cutaways:
+            c0 = max(c0, cutaways[-1]["t1"])
+        if c1 - c0 >= 0.3 and Path(str(c["src"])).expanduser().is_file():
+            cutaways.append({"t0": c0, "t1": c1, "src": str(c["src"]), "start_s": float(c.get("start_s") or 0.0)})
+
+    edges = sorted({0.0, snap(dur), *(r["t0"] for r in rows), *(c["t0"] for c in cutaways), *(c["t1"] for c in cutaways)})
+    segs: List[Dict[str, Any]] = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        n_frames = int(round((b - a) * fps))      # 起止都在帧上，这就是这一段的帧数；出片按它截，不按秒
+        if n_frames < 1:
+            continue
+        cut = next((c for c in cutaways if c["t0"] <= a < c["t1"]), None)
+        if cut is not None:
+            segs.append({"t0": a, "t1": b, "frames": n_frames, "cutaway": cut["src"], "start_s": cut["start_s"] + (a - cut["t0"]),
+                         "scale": 1.0, "focus": (0.5, 0.45), "push": 0.0})
+            continue
+        shot = next((r for r in reversed(rows) if r["t0"] <= a + 1e-6), rows[0])
+        seg = {"t0": a, "t1": b, "frames": n_frames, "start_s": a, "scale": shot["scale"], "focus": shot["focus"], "push": shot["push"]}
+        if shot.get("pip"):
+            seg["pip"], seg["backdrop"] = shot["pip"], shot.get("backdrop") or {}
+        segs.append(seg)
+    return segs
+
+
+def _circle_mask(path: Path, d: int) -> Path:
+    """直径 d 的圆形灰度蒙版（一帧 PNG，边缘 1 像素过渡）。"""
+    if not path.is_file():
+        rad = d / 2.0 - 1.0
+        geq_expr = f"clip(255*({rad:.2f}-hypot(X-{d / 2.0 - 0.5:.2f},Y-{d / 2.0 - 0.5:.2f})),0,255)"
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c=black:s={d}x{d}:d=0.04,format=gray,geq=lum='{geq_expr}'",
+                "-frames:v", "1", str(path),
+            ],
+            check=True,
+        )
+    return path
+
+
+def _prepare_presenter_pip_clip(
+    src_path: Path,
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    frames: int,
+    start_s: float,
+    fps: int,
+    grade_id: str,
+    pip: Dict[str, float],
+    zoom: float,
+    focus_xy: Tuple[float, float],
+    backdrop: Dict[str, Any],
+    mask_dir: Path,
+) -> Tuple[Path, Dict[str, int]]:
+    """主讲缩成圆窗的一段：底下是同一段主讲画面虚化压暗（还在动），圆窗里是主讲本人（口型照旧对得上）。
+
+    圆窗的位置、直径（``pip``，成片像素）、取景（``zoom``、``focus_xy``）和底层的虚化 / 压暗 / 去色程度
+    （``backdrop`` 的 ``blur``、``dim``、``sat``）都由规格给；返回实际落在偶数像素上的圆窗矩形，画圈的那层照它画。
+    这一段正好 ``frames`` 帧（按帧数截，理由见 ``_prepare_clean_clip`` 的 ``exact_frames``）。
+    """
+    src = Path(src_path).resolve()
+    out = Path(out_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    d = max(64, int(round(float(pip["d"]) / 2)) * 2)
+    x = max(0, min(width - d, int(round(float(pip["x"])))))
+    y = max(0, min(height - d, int(round(float(pip["y"])))))
+    side = max(d, min(width, height, int(round(min(width, height) / max(1.0, float(zoom)) / 2)) * 2))
+    fx, fy = max(0.0, min(1.0, float(focus_xy[0]))), max(0.0, min(1.0, float(focus_xy[1])))
+
+    def num(key: str, default: float, lo: float, hi: float) -> float:
+        try:
+            return max(lo, min(hi, float(backdrop.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+    blur, dim, sat = num("blur", 20.0, 0.0, 80.0), num("dim", 0.5, 0.05, 1.0), num("sat", 0.6, 0.0, 1.0)
+
+    g = None if grade_id == "none" else (COLOR_GRADES.get(grade_id) or COLOR_GRADES["documentary_dark"])
+    grade = f",{g['grade']}" if g is not None else ""
+    bw, bh = max(2, int(round(width / 8)) * 2), max(2, int(round(height / 8)) * 2)     # 先缩到 1/4 再虚化：快，结果一样糊
+    soft = f"gblur=sigma={blur / 4.0:.2f}," if blur > 0.5 else ""
+    mask = _circle_mask(mask_dir / f"pip_mask_{d}.png", d)
+    fc = (
+        f"[0:v]fps={fps}:start_time=0,scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1{grade},split[a][b];"
+        f"[a]scale={bw}:{bh},{soft}scale={width}:{height}:flags=bilinear,format=yuv420p,hue=s={sat:.3f},lut=y='16+(val-16)*{dim:.3f}'[bg];"
+        f"[b]crop={side}:{side}:x='round(max(0,min(iw-{side},iw*{fx:.3f}-{side}/2)))':y='round(max(0,min(ih-{side},ih*{fy:.3f}-{side}/2)))',"
+        f"scale={d}:{d}:flags=lanczos,format=rgba[pa];"
+        f"[1:v]format=gray[pm];[pa][pm]alphamerge[pip];"
+        f"[bg][pip]overlay=x={x}:y={y},format=yuv420p[v]"
+    )
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-stream_loop", "-1", "-ss", f"{max(0.0, start_s):.3f}", "-i", str(src),
+            "-loop", "1", "-framerate", str(fps), "-i", str(mask),
+            "-filter_complex", fc, "-map", "[v]",
+            "-frames:v", str(max(1, int(frames))), "-an",
+            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            str(out),
+        ],
+        check=True,
+    )
+    return out, {"x": x, "y": y, "d": d}
+
+
+def _render_fe_12_evidence_over_presenter(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_12_evidence_over_presenter: lip-synced continuous presenter A-roll, cut into shots by the plan's shot list."""
+    p = dict(sc.get("props") or {})
+    src = Path(p.get("src_media") or sc.get("bg_media") or "").expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"FE_12_evidence_over_presenter 缺少有效口播视频：{src}")
+
+    dur = float(sc["duration_s"])
+    shot_grade = str(p.get("grade") or "none")
+    segs = _fe12_segments(p, dur, fps)
+
+    seg_dir = work_dir / f"{sc['id']}_fe12"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_paths: List[Path] = []
+    pip_marks: List[Dict[str, Any]] = []
+    for idx, seg in enumerate(segs):
+        sp = seg_dir / f"seg_{idx:02d}.mp4"
+        if seg.get("pip") and not seg.get("cutaway"):
+            _, rect = _prepare_presenter_pip_clip(
+                src, sp,
+                width=width, height=height, frames=seg["frames"], start_s=float(seg["start_s"]),
+                fps=fps, grade_id=shot_grade, pip=seg["pip"], zoom=seg["scale"], focus_xy=seg["focus"],
+                backdrop=seg.get("backdrop") or {}, mask_dir=seg_dir,
+            )
+            seg_paths.append(sp)
+            if pip_marks and abs(pip_marks[-1]["t1"] - seg["t0"]) < 1e-6 and all(pip_marks[-1][k] == rect[k] for k in rect):
+                pip_marks[-1]["t1"] = round(seg["t1"], 4)
+            else:
+                pip_marks.append({"t0": round(seg["t0"], 4), "t1": round(seg["t1"], 4), **rect})
+            continue
+        _prepare_clean_clip(
+            Path(seg["cutaway"]).expanduser().resolve() if seg.get("cutaway") else src,
+            sp,
+            width=width,
+            height=height,
+            duration_s=seg["t1"] - seg["t0"],
+            start_s=float(seg["start_s"]),
+            fps=fps,
+            grade_id=shot_grade,
+            push_pct_per_s=seg["push"],
+            scale_factor=seg["scale"],
+            focus_xy=seg["focus"],
+            vignette=False,
+            exact_frames=seg["frames"],
+        )
+        seg_paths.append(sp)
+    p["_shot_times"] = [round(seg["t0"], 3) for seg in segs]
+    if pip_marks:
+        p["_pip_segments"] = pip_marks      # 画圈的那层照这个画（起止落在帧上，和画面换版式是同一帧）
+
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    if len(seg_paths) == 1:
+        shutil.copy2(seg_paths[0], out_raw)
+    else:
+        lst = seg_dir / "concat.txt"
+        lst.write_text("".join(f"file '{sp.resolve()}'\n" for sp in seg_paths), encoding="utf-8")
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(lst),
+                "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+    return out_raw, p
+
+
+def _fe13_mode_rows(modes: Any, dur: float, fps: int) -> List[Dict[str, Any]]:
+    """FE_13 两种形态的时间线：首尾相接盖满整段，起止都落在帧上，每段记着自己有几帧。
+
+    画面层按 ``frames`` 一段段出，画外壳的那层按 ``t0`` / ``t1`` 换形态，两边在同一帧换。不到两帧的缝并给前一段，
+    相邻两段形态一样的合成一段。
+    """
+    total_n = max(1, int(round(dur * fps)))
+
+    def snap_n(t: Any) -> int:
+        return max(0, min(total_n, int(round(float(t) * fps))))
+
+    rows: List[Tuple[int, int, str]] = []
+    cur_n = 0
+    for seg in sorted((m for m in (modes or []) if isinstance(m, dict)), key=lambda x: float(x.get("t0", 0.0))):
+        a_n = max(cur_n, snap_n(seg.get("t0", 0.0)))
+        b_n = snap_n(seg.get("t1", dur))
+        if b_n - a_n < 2:
+            continue
+        if a_n - cur_n >= 2:
+            rows.append((cur_n, a_n, "aroll_dock"))
+        elif rows:
+            rows[-1] = (rows[-1][0], a_n, rows[-1][2])
+        else:
+            a_n = 0
+        rows.append((a_n, b_n, str(seg.get("mode") or "aroll_dock")))
+        cur_n = b_n
+    if total_n - cur_n >= 2 or not rows:
+        rows.append((cur_n, total_n, "aroll_dock"))
+    else:
+        rows[-1] = (rows[-1][0], total_n, rows[-1][2])
+    merged: List[Tuple[int, int, str]] = []
+    for a_n, b_n, mode in rows:
+        if merged and merged[-1][2] == mode:
+            merged[-1] = (merged[-1][0], b_n, mode)
+        else:
+            merged.append((a_n, b_n, mode))
+    return [{"t0": round(a_n / fps, 6), "t1": round(b_n / fps, 6), "mode": mode, "frames": b_n - a_n} for a_n, b_n, mode in merged]
+
+
+def _render_fe_13_vertical_shell_presenter(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_13_vertical_shell_presenter: 9:16 dual-mode shell (upper 74% A-roll dock <-> lower live 30fps PiP)."""
+    p = dict(sc.get("props") or {})
+    src = Path(p.get("src_media") or sc.get("bg_media") or "").expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"FE_13_vertical_shell_presenter 缺少有效竖屏口播视频：{src}")
+
+    dur = float(sc["duration_s"])
+    norm_modes = _fe13_mode_rows(p.get("mode_segments"), dur, fps)
+
+    # 上面主讲的高度和模板里 FE_13 的版式一致（1080x1920 时 1420）
+    aroll_h = int(round(height * 0.74 / 2) * 2)
+    # 放证据时主讲缩成贴边的小圆窗（位置、直径由规格的 shell_pip 给，成片像素；不给就放左下角）
+    sp_raw = p.get("shell_pip") if isinstance(p.get("shell_pip"), dict) else {}
+    try:
+        pip_size = max(64, int(round(float(sp_raw.get("d", width * 0.17)) / 2)) * 2)
+        pip_x = max(0, min(width - pip_size, int(round(float(sp_raw.get("x", width * 0.044))))))
+        pip_y = max(0, min(height - pip_size, int(round(float(sp_raw.get("y", height * 0.625))))))
+    except (TypeError, ValueError):
+        pip_size = max(64, int(round(width * 0.17 / 2)) * 2)
+        pip_x, pip_y = int(round(width * 0.044)), int(round(height * 0.625))
+    p["_shell_geom"] = {
+        "aroll_h": aroll_h,
+        "pip_x": pip_x,
+        "pip_y": pip_y,
+        "pip_w": pip_size,
+        "pip_h": pip_size,
+        "pip_shape": "circle",
+    }
+    p["_mode_segments"] = norm_modes
+
+    seg_dir = work_dir / f"{sc['id']}_fe13"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    pip_mask = _circle_mask(seg_dir / f"pip_mask_{pip_size}.png", pip_size)
+    face_w = int(round(pip_size * 1.35 / 2)) * 2      # 圆窗取头肩：比圆窗宽一些再裁
+    seg_paths: List[Path] = []
+    for idx, seg in enumerate(norm_modes):
+        a, mode, n_frames = float(seg["t0"]), str(seg["mode"]), int(seg["frames"])
+        seg_d = (n_frames + 2) / fps        # 纯色底多给两帧，出多少帧由 -frames:v 定
+        sp = seg_dir / f"seg_{idx:02d}_{mode}.mp4"
+        # 主讲那一路从第 0 帧起（start_time=0）：-ss 落在源片两帧之间时它的第一帧会晚到，不补的话这一段的第一帧只有底色
+        if mode == "viewport_pip":
+            fc = (
+                f"color=c=#111318:s={width}x{height}:r={fps}:d={seg_d:.3f}[bg];"
+                f"[0:v]fps={fps}:start_time=0,scale={face_w}:{face_w}:force_original_aspect_ratio=increase,"
+                f"crop={pip_size}:{pip_size}:'(iw-{pip_size})/2':'max(0,(ih-{pip_size})*0.14)',setsar=1,format=rgba[pa];"
+                f"[1:v]format=gray[pm];[pa][pm]alphamerge[pip];"
+                f"[bg][pip]overlay={pip_x}:{pip_y}:shortest=1,format=yuv420p[v]"
+            )
+        else:
+            fc = (
+                f"color=c=#111318:s={width}x{height}:r={fps}:d={seg_d:.3f}[bg];"
+                f"[0:v]fps={fps}:start_time=0,scale={width}:{aroll_h}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{aroll_h}:'(iw-{width})/2':'max(0,(ih-{aroll_h})*0.18)',setsar=1[top];"
+                f"[bg][top]overlay=0:0:shortest=1,format=yuv420p[v]"
+            )
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-stream_loop", "-1", "-ss", f"{a:.6f}", "-i", str(src),
+                *(["-loop", "1", "-framerate", str(fps), "-i", str(pip_mask)] if mode == "viewport_pip" else []),
+                "-frames:v", str(n_frames),
+                "-filter_complex", fc,
+                "-map", "[v]", "-an",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(sp),
+            ],
+            check=True,
+        )
+        seg_paths.append(sp)
+
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    if len(seg_paths) == 1:
+        shutil.copy2(seg_paths[0], out_raw)
+    else:
+        lst = seg_dir / "concat.txt"
+        lst.write_text("".join(f"file '{sp.resolve()}'\n" for sp in seg_paths), encoding="utf-8")
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(lst),
+                "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+    return out_raw, p
+
+
+def _render_fe_14_whiteboard_progressive(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_14_whiteboard_progressive: Tier-1 zero-camera progressive whiteboard / chalkboard canvas."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    theme = str(p.get("theme") or "paper_cream").lower()
+    bg_hex = "#1B2026" if "chalk" in theme or "dark" in theme else "#FDFDFB"
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c={bg_hex}:s={width}x{height}:r={fps}:d={dur:.3f}",
+            "-an",
+            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            str(out_raw),
+        ],
+        check=True,
+    )
+    return out_raw, p
+
+
+def _render_fe_15_meme_essay_stream(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_15_meme_essay_stream: obsidian #000000 stage for Tier-1 hard-cut roast/meme essay."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}",
+            "-an",
+            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            str(out_raw),
+        ],
+        check=True,
+    )
+    return out_raw, p
+
+
+def _render_fe_16_cinema_letterbox_commentary(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_16_cinema_letterbox_commentary: 2.35:1 CinemaScope letterbox container over optional real clip."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+    if src and src.is_file():
+        bar_h = int(round(height * 0.122 / 2) * 2)  # 132px top & bottom on 1080p -> exact 2.35:1 aperture (1920x816)
+        ap_h = height - 2 * bar_h
+        fc = (
+            f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
+            f"[0:v]fps={fps},scale={width}:{ap_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{ap_h}:'(iw-{width})/2':'(ih-{ap_h})/2',setsar=1[mid];"
+            f"[bg][mid]overlay=0:{bar_h}:shortest=1,format=yuv420p[v]"
+        )
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-stream_loop", "-1", "-i", str(src),
+                "-t", f"{dur:.3f}",
+                "-filter_complex", fc,
+                "-map", "[v]", "-an",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+    else:
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c=#050608:s={width}x{height}:r={fps}:d={dur:.3f}",
+                "-an",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+    return out_raw, p
+
+
+def _make_solid_canvas(
+    out_raw: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    dur: float,
+    hex_color: str = "#0B0D12",
+) -> Path:
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c={hex_color}:s={width}x{height}:r={fps}:d={dur:.3f}",
+            "-an",
+            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            str(out_raw),
+        ],
+        check=True,
+    )
+    return out_raw
+
+
+def _render_fe_17_screen_demo_zoom(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_17_screen_demo_zoom: desktop/mobile screen recording with smooth focal zoom-ins & optional presenter PiP."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+    pip_raw = p.get("pip_media")
+    pip_src = Path(str(pip_raw)).expanduser().resolve() if pip_raw else None
+
+    seg_dir = work_dir / f"{sc['id']}_fe17"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    if src and src.is_file():
+        norm = _prepare_clean_clip(
+            src,
+            seg_dir / "screen_norm.mp4",
+            width=width,
+            height=height,
+            duration_s=dur + 0.1,
+            start_s=float(p.get("start_s", 0.0)),
+            fps=fps,
+            grade_id="none",
+            push_pct_per_s=0.0,
+            vignette=False,
+        )
+        zoom_events = [e for e in (p.get("zoom_events") or []) if isinstance(e, dict)]
+        active_z = next((e for e in zoom_events if float(e.get("scale", 1.0)) > 1.05), None)
+        base_main = seg_dir / "screen_zoomed.mp4"
+        if active_z:
+            fx = max(0.15, min(0.85, float(active_z.get("x", 0.50))))
+            fy = max(0.15, min(0.85, float(active_z.get("y", 0.45))))
+            z_max = max(1.18, min(2.4, float(active_z.get("scale", 1.55))))
+            z0 = max(0.10, min(dur - 0.80, float(active_z.get("t0", dur * 0.2))))
+            z1 = max(z0 + 0.50, min(dur - 0.10, float(active_z.get("t1", dur * 0.8))))
+            ramp = max(0.18, min((z1 - z0) * 0.35, 0.40))
+            f0 = max(1, int(round(z0 * fps)))
+            f1 = max(f0 + 6, int(round(z1 * fps)))
+            fr = max(2, int(round(ramp * fps)))
+            dz = z_max - 1.0
+            z_expr = (
+                f"max(1.0,1+"
+                f"if(lt(on,{f0}),0,"
+                f"if(lt(on,{f0 + fr}),{dz:.4f}*(0.5-0.5*cos(PI*(on-{f0})/{fr})),"
+                f"if(lte(on,{f1 - fr}),{dz:.4f},"
+                f"if(lt(on,{f1}),{dz:.4f}*(0.5-0.5*cos(PI*({f1}-on)/{fr})),0)))))"
+            )
+            x_expr = f"max(0,min(iw-iw/zoom,iw*{fx:.4f}-iw/zoom/2))"
+            y_expr = f"max(0,min(ih-ih/zoom,ih*{fy:.4f}-ih/zoom/2))"
+            vf = f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},setsar=1,format=yuv420p"
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(norm), "-vf", vf, "-t", f"{dur:.3f}",
+                    "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                    str(base_main),
+                ],
+                check=True,
+            )
+        else:
+            shutil.copy2(norm, base_main)
+        p["_has_live_screen"] = True
+    else:
+        base_main = _make_solid_canvas(seg_dir / "screen_slate.mp4", width=width, height=height, fps=fps, dur=dur, hex_color="#0D1117")
+        p["_has_live_screen"] = False
+
+    if pip_src and pip_src.is_file():
+        is_v = width < height
+        pw = int(round((width * 0.28 if is_v else width * 0.19) / 2)) * 2
+        ph = pw
+        ox = width - pw - (48 if is_v else 52)
+        oy = height - ph - (420 if is_v else 148)
+        pip_clip = _prepare_clean_clip(
+            pip_src,
+            seg_dir / "pip_cam.mp4",
+            width=pw,
+            height=ph,
+            duration_s=dur + 0.1,
+            start_s=float(p.get("pip_start_s", 0.0)),
+            fps=fps,
+            grade_id="none",
+            push_pct_per_s=0.0,
+            vignette=False,
+        )
+        mask_png = seg_dir / "pip_mask.png"
+        rad = pw / 2.0 - 1.5
+        geq_expr = f"clip(255*({rad:.2f}-hypot(X-{pw/2.0:.2f},Y-{ph/2.0:.2f})),0,255)"
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c=black:s={pw}x{ph}:d=0.04,format=gray,geq=lum='{geq_expr}'",
+                "-frames:v", "1", str(mask_png),
+            ],
+            check=True,
+        )
+        fc = (
+            f"[1:v]format=rgba[pa];[2:v]format=gray[pm];"
+            f"[pa][pm]alphamerge[pip_a];"
+            f"[0:v][pip_a]overlay=x={ox}:y={oy}:shortest=1,format=yuv420p[v]"
+        )
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(base_main), "-i", str(pip_clip),
+                "-loop", "1", "-framerate", str(fps), "-i", str(mask_png),
+                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+        p["_pip_rect"] = {"x": ox, "y": oy, "w": pw, "h": ph, "shape": "circle"}
+    else:
+        shutil.copy2(base_main, out_raw)
+
+    return out_raw, p
+
+
+def _render_fe_18_product_spec_compare(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_18_product_spec_compare: hardware/product/lab audit footage or dual-clip split compare + telemetry HUD."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    seg_dir = work_dir / f"{sc['id']}_fe18"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    cmp_a_raw = p.get("compare_media_a")
+    cmp_b_raw = p.get("compare_media_b")
+    cmp_a = Path(str(cmp_a_raw)).expanduser().resolve() if cmp_a_raw else None
+    cmp_b = Path(str(cmp_b_raw)).expanduser().resolve() if cmp_b_raw else None
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+
+    if cmp_a and cmp_a.is_file() and cmp_b and cmp_b.is_file():
+        is_v = width < height
+        half_w = (width // 2 // 2) * 2
+        half_h = (height // 2 // 2) * 2
+        if is_v:
+            ca = _prepare_clean_clip(cmp_a, seg_dir / "cmp_a.mp4", width=width, height=half_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.6, vignette=False)
+            cb = _prepare_clean_clip(cmp_b, seg_dir / "cmp_b.mp4", width=width, height=half_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.6, vignette=False)
+            fc = "[0:v][1:v]vstack=inputs=2,format=yuv420p[v]"
+        else:
+            ca = _prepare_clean_clip(cmp_a, seg_dir / "cmp_a.mp4", width=half_w, height=height, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.6, vignette=False)
+            cb = _prepare_clean_clip(cmp_b, seg_dir / "cmp_b.mp4", width=half_w, height=height, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.6, vignette=False)
+            fc = "[0:v][1:v]hstack=inputs=2,format=yuv420p[v]"
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(ca), "-i", str(cb),
+                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+        p["_dual_live_compare"] = True
+    elif src and src.is_file():
+        _prepare_clean_clip(
+            src,
+            out_raw,
+            width=width,
+            height=height,
+            duration_s=dur,
+            start_s=float(p.get("start_s", 0.0)),
+            fps=fps,
+            grade_id="none",
+            push_pct_per_s=0.5,
+            vignette=False,
+        )
+        p["_has_live_video"] = True
+    else:
+        bg_hex = "#F5F4EF" if str(p.get("theme") or "").lower() == "light_review" else "#0B0D12"
+        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color=bg_hex)
+        p["_has_live_video"] = False
+
+    return out_raw, p
+
+
+def _render_fe_19_tactics_telestrator(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_19_tactics_telestrator: live match freeze-frame telestrator OR procedural 2D tactical pitch/court/rift board."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+
+    if src and src.is_file():
+        seg_dir = work_dir / f"{sc['id']}_fe19"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        norm = _prepare_clean_clip(
+            src,
+            seg_dir / "match_norm.mp4",
+            width=width,
+            height=height,
+            duration_s=dur + 0.1,
+            start_s=float(p.get("start_s", 0.0)),
+            fps=fps,
+            grade_id="none",
+            push_pct_per_s=0.0,
+            vignette=False,
+        )
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(norm),
+                "-vf", "eq=brightness=-0.06:contrast=1.06:saturation=0.88,format=yuv420p",
+                "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+        p["_has_match_video"] = True
+    else:
+        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#0A1018")
+        p["_has_match_video"] = False
+
+    return out_raw, p
+
+
+def _render_fe_20_dual_speaker_podcast(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_20_dual_speaker_podcast: dual-camera split podcast, single-camera interview, or studio dual-speaker audio stage."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    seg_dir = work_dir / f"{sc['id']}_fe20"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    sa_raw = p.get("speaker_a_media")
+    sb_raw = p.get("speaker_b_media")
+    sa = Path(str(sa_raw)).expanduser().resolve() if sa_raw else None
+    sb = Path(str(sb_raw)).expanduser().resolve() if sb_raw else None
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+    is_v = width < height
+
+    if sa and sa.is_file() and sb and sb.is_file():
+        if is_v:
+            pane_w, pane_h = 980, 620
+            x_a, y_a = (width - pane_w) // 2, 220
+            x_b, y_b = (width - pane_w) // 2, 220 + pane_h + 28
+        else:
+            pane_w, pane_h = 884, 720
+            x_a, y_a = 64, 152
+            x_b, y_b = 64 + pane_w + 24, 152
+        ca = _prepare_clean_clip(sa, seg_dir / "spk_a.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False)
+        cb = _prepare_clean_clip(sb, seg_dir / "spk_b.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False)
+        fc = (
+            f"color=c=#111012:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
+            f"[bg][0:v]overlay={x_a}:{y_a}:shortest=1[tmp];"
+            f"[tmp][1:v]overlay={x_b}:{y_b}:shortest=1,format=yuv420p[v]"
+        )
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(ca), "-i", str(cb),
+                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+        p["_dual_cam_layout"] = {
+            "a": {"x": x_a, "y": y_a, "w": pane_w, "h": pane_h},
+            "b": {"x": x_b, "y": y_b, "w": pane_w, "h": pane_h},
+        }
+    elif src and src.is_file():
+        _prepare_clean_clip(
+            src,
+            out_raw,
+            width=width,
+            height=height,
+            duration_s=dur,
+            start_s=float(p.get("start_s", 0.0)),
+            fps=fps,
+            grade_id="none",
+            push_pct_per_s=0.4,
+            vignette=False,
+        )
+        p["_single_cam_interview"] = True
+    else:
+        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#111012")
+        p["_audio_podcast_stage"] = True
+
+    return out_raw, p
+
+
+def _render_fe_21_cinematic_vlog_coach(
+    sc: Dict[str, Any],
+    work_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    grade_id: str,
+) -> Tuple[Path, Dict[str, Any]]:
+    """FE_21_cinematic_vlog_coach: creator camera polish for fitness coach / poetic craft / travel doc / comedy beat-sync."""
+    p = dict(sc.get("props") or {})
+    dur = float(sc["duration_s"])
+    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
+    seg_dir = work_dir / f"{sc['id']}_fe21"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    pool: List[Tuple[Path, float]] = []
+    for item in list(p.get("clips") or []):
+        if isinstance(item, (str, Path)):
+            mp, st = Path(item).expanduser().resolve(), 0.0
+        elif isinstance(item, dict):
+            mp = Path(item.get("media") or item.get("path") or "").expanduser().resolve()
+            st = float(item.get("start_s", 0.0) or 0.0)
+        else:
+            continue
+        if mp.is_file():
+            pool.append((mp, st))
+    if not pool:
+        src_raw = p.get("src_media") or sc.get("bg_media")
+        src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+        if src and src.is_file():
+            pool.append((src, float(p.get("start_s", 0.0))))
+
+    if len(pool) >= 2:
+        n_segs = min(len(pool), max(2, int(round(dur / 3.5))))
+        seg_d = dur / n_segs
+        seg_paths: List[Path] = []
+        for idx in range(n_segs):
+            mp, st = pool[idx % len(pool)]
+            sp = seg_dir / f"clip_{idx:02d}.mp4"
+            _prepare_clean_clip(mp, sp, width=width, height=height, duration_s=seg_d, start_s=st, fps=fps, grade_id="none", push_pct_per_s=0.6 if idx % 2 == 0 else -0.5, vignette=False)
+            seg_paths.append(sp)
+        lst = seg_dir / "concat.txt"
+        lst.write_text("".join(f"file '{sp.resolve()}'\n" for sp in seg_paths), encoding="utf-8")
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(lst),
+                "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                str(out_raw),
+            ],
+            check=True,
+        )
+        p["_has_live_footage"] = True
+    elif len(pool) == 1:
+        mp, st = pool[0]
+        _prepare_clean_clip(mp, out_raw, width=width, height=height, duration_s=dur, start_s=st, fps=fps, grade_id="none", push_pct_per_s=0.5, vignette=False)
+        p["_has_live_footage"] = True
+    else:
+        sub_mode = str(p.get("sub_mode") or "fitness_coach").lower()
+        bg_hex = "#F4F0E6" if sub_mode == "poetic_craft" else ("#12161F" if sub_mode == "fitness_coach" else "#0E1015")
+        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color=bg_hex)
+        p["_has_live_footage"] = False
+
+    return out_raw, p
+
+
+def render_footage_edit_batch(
+    scenes: List[Dict[str, Any]],
+    style: Dict[str, Any],
+    work_dir: Path,
+    *,
+    fps: int = 30,
+    concurrency: int = 3,
+    plan_token: Optional[str] = None,
+) -> List[Path]:
+    """Render a batch of Engine 1 (`footage_edit`) scenes: ffmpeg video edit + Chrome transparent HUD overlay."""
+    scenes_dir = work_dir / "scenes"
+    overlays_dir = work_dir / "overlays"
+    fe_work = work_dir / "fe_work"
+    qa_dir = work_dir / "scene_qa"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    fe_work.mkdir(parents=True, exist_ok=True)
+    qa_dir.mkdir(parents=True, exist_ok=True)
+
+    grade_id = str(style.get("color_grade") or "documentary_dark")
+    is_light_style = str(style.get("tone") or "").lower() == "light"
+    hud_jobs: List[Dict[str, Any]] = []
+    out_clips: List[Path] = []
+
+    for sc in scenes:
+        w, h = (1920, 1080) if sc["ratio"] == "16x9" else (1080, 1920)
+        tid = sc["template_id"]
+        clip_path = scenes_dir / f"{sc['id']}.mp4"
+        out_clips.append(clip_path)
+
+        if tid == "FE_12_evidence_over_presenter":
+            base_vid, hud_props = _render_fe_12_evidence_over_presenter(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_13_vertical_shell_presenter":
+            base_vid, hud_props = _render_fe_13_vertical_shell_presenter(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_14_whiteboard_progressive":
+            base_vid, hud_props = _render_fe_14_whiteboard_progressive(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_15_meme_essay_stream":
+            base_vid, hud_props = _render_fe_15_meme_essay_stream(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_16_cinema_letterbox_commentary":
+            base_vid, hud_props = _render_fe_16_cinema_letterbox_commentary(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_17_screen_demo_zoom":
+            base_vid, hud_props = _render_fe_17_screen_demo_zoom(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_18_product_spec_compare":
+            base_vid, hud_props = _render_fe_18_product_spec_compare(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_19_tactics_telestrator":
+            base_vid, hud_props = _render_fe_19_tactics_telestrator(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_20_dual_speaker_podcast":
+            base_vid, hud_props = _render_fe_20_dual_speaker_podcast(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        elif tid == "FE_21_cinematic_vlog_coach":
+            base_vid, hud_props = _render_fe_21_cinematic_vlog_coach(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+        else:
+            raise ValueError(f"出片只认逐词导演的原语 FE_12–FE_21，收到 '{tid}'：请先调 plan_video，把它返回的 draft_spec 原样交给 create_video")
+
+        # Normalize captions for footage_hud.html
+        caps = sc.get("captions")
+        if not caps and sc.get("caption"):
+            caps = [{
+                "t0": 0.08,
+                "t1": max(0.25, float(sc["duration_s"]) - 0.10),
+                "text": str(sc["caption"]),
+                "sub": str(sc.get("caption_sub") or ""),
+                "highlight": str(sc.get("caption_highlight") or ""),
+            }]
+
+        hud_spec = {
+            "template_id": tid,
+            "ratio": sc["ratio"],
+            "duration_s": float(sc["duration_s"]),
+            "accent": sc.get("caption_accent") or style.get("accent") or "#FF6A00",
+            "props": hud_props,
+            "captions": caps or [],
+        }
+        ov_mov = overlays_dir / f"{sc['id']}_overlay.mov"
+        sc["tracks"] = {"v1": str(base_vid.resolve()), "v2": str(ov_mov.resolve())}
+        hud_jobs.append({
+            "id": sc["id"],
+            "mode": "clip",
+            "stageShell": str(FOOTAGE_HUD_HTML),
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "durationS": float(sc["duration_s"]),
+            "omitBackground": True,
+            "bgVideo": str(base_vid),
+            "outOverlayMov": str(ov_mov),
+            "templateSpec": hud_spec,
+            "outVideo": str(clip_path),
+            "outPath": str(clip_path),
+            "qaPath": str(qa_dir / f"{sc['id']}_layout.json"),
+        })
+
+    if hud_jobs:
+        tids = sorted({str(j["templateSpec"]["template_id"]) for j in hud_jobs if j["templateSpec"].get("template_id")})
+        bundle = brain_client.fetch_render_bundle("footage_edit", tids, plan_token=plan_token)
+        with EphemeralRenderServer({"footage_edit": bundle}) as srv:
+            shell_url = srv.shell_url("footage_edit")
+            for j in hud_jobs:
+                j["stageShell"] = shell_url
+                j["templateSpec"] = srv.rewrite_spec_media(j["templateSpec"], base_dir=work_dir)
+            jobs_file = fe_work / "render_jobs_fe.json"
+            jobs_file.write_text(json.dumps(hud_jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+            node_bin = ffmpeg_compat.resolve("node") or "node"
+            r = ffmpeg_compat.run(
+                [node_bin, str(CHROME_HTML_RENDERER), "--jobs", str(jobs_file), "--concurrency", str(max(1, min(concurrency, len(hud_jobs))))],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"引擎 1 HUD Chrome 合成失败（exit {r.returncode}）：\n{r.stderr[-1500:]}\n{r.stdout[-800:]}")
+    return out_clips

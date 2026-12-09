@@ -1,0 +1,143 @@
+mediar 拆参考视频的「选择视频…」（mediar 决策记录 #133）：主进程多登记一个 IPC mediar-desktop:video-pick，弹系统的选文件窗口
+（先列常见视频格式，也能切到所有文件），预加载脚本给页面 __MEDIAR_VIDEO_PICKER__.pick()；和 dsh 的选文件夹共用同一套
+「只认本应用主窗口的主框架、同时只开一个窗口」的处理。网页版没有这个全局，照旧填路径。
+对 urjarvis bb116d3329d6，打在 0001、0002 之后，由 mediar 的 shell/make_desktop.py 打在覆盖树里的 apps/desktop 副本上。
+
+diff --git a/apps/desktop/src/directory-picker.ts b/apps/desktop/src/directory-picker.ts
+index e7cf84c..2588511 100644
+--- a/apps/desktop/src/directory-picker.ts
++++ b/apps/desktop/src/directory-picker.ts
+@@ -1,19 +1,41 @@
+-/** Window-owned workspace directory dialogs for the local Desktop renderer. */
++/** Window-owned workspace directory and mediar reference-video dialogs for the local Desktop renderer. */
+ 
+-import { dialog, ipcMain, type BrowserWindow } from 'electron'
++import { dialog, ipcMain, type BrowserWindow, type OpenDialogOptions } from 'electron'
+ import { DESKTOP_IPC, assertDesktopSender } from './ipc.ts'
+ 
+ /**
+- * Install the application-lifetime directory picker IPC handler.
++ * Video extensions the mediar reference-video dialog lists first; its second filter shows every file,
++ * so a container the list misses can still be chosen.
++ */
++export const MEDIAR_VIDEO_EXTENSIONS: readonly string[] = Object.freeze(['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi', 'flv', 'ts', 'mts'])
++
++/**
++ * Install the application-lifetime directory picker and mediar video picker IPC handlers.
+  * @param getWindow - Current local application window; shell pages and subframes cannot open dialogs.
+  */
+ export function installDesktopDirectoryPicker(getWindow: () => BrowserWindow | undefined): void {
++  installOwnedOpenDialog(getWindow, DESKTOP_IPC.directoryPick, 'directory picker', { properties: ['openDirectory', 'createDirectory'] })
++  installOwnedOpenDialog(getWindow, DESKTOP_IPC.mediarVideoPick, 'video picker', {
++    properties: ['openFile'],
++    filters: [{ name: '视频', extensions: [...MEDIAR_VIDEO_EXTENSIONS] }, { name: '所有文件', extensions: ['*'] }],
++  })
++}
++
++/**
++ * Answer `channel` with the first path chosen in a dialog parented to the application window, or null when
++ * the dialog is canceled or the window closes; concurrent requests share one open dialog per window.
++ * @param getWindow - Current local application window.
++ * @param channel - IPC channel the handler owns.
++ * @param label - Dialog name in the rejection message for unowned renderers.
++ * @param options - Electron open-dialog options.
++ */
++function installOwnedOpenDialog(getWindow: () => BrowserWindow | undefined, channel: string, label: string, options: OpenDialogOptions): void {
+   const pending = new WeakMap<BrowserWindow, Promise<string | null>>()
+-  ipcMain.handle(DESKTOP_IPC.directoryPick, async (event) => {
++  ipcMain.handle(channel, async (event) => {
+     const window = getWindow()
+     if (window === undefined || window.isDestroyed() || event.sender !== window.webContents
+       || event.senderFrame !== window.webContents.mainFrame) {
+-      throw new Error('dsh desktop: rejected directory picker from an unowned renderer')
++      throw new Error(`dsh desktop: rejected ${label} from an unowned renderer`)
+     }
+     assertDesktopSender(event, ['app'])
+     const existing = pending.get(window)
+@@ -21,7 +43,7 @@ export function installDesktopDirectoryPicker(getWindow: () => BrowserWindow | u
+     if (window.isMinimized()) window.restore()
+     window.show()
+     window.focus()
+-    const result = dialog.showOpenDialog(window, { properties: ['openDirectory', 'createDirectory'] }).then(
++    const result = dialog.showOpenDialog(window, options).then(
+       ({ canceled, filePaths }) => window.isDestroyed() || canceled ? null : filePaths[0] ?? null,
+     ).finally(() => { pending.delete(window) })
+     pending.set(window, result)
+diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
+index 83ebe74..827b8d2 100644
+--- a/apps/desktop/src/ipc.ts
++++ b/apps/desktop/src/ipc.ts
+@@ -27,6 +27,7 @@ export const DESKTOP_IPC = {
+   browserRelease: 'dsh-desktop:browser-release',
+   browserOpenRequested: 'dsh-desktop:browser-open-requested',
+   directoryPick: 'dsh-desktop:directory-pick',
++  mediarVideoPick: 'mediar-desktop:video-pick',
+   fileDragPrepare: 'dsh-desktop:file-drag-prepare',
+   fileDragCancel: 'dsh-desktop:file-drag-cancel',
+   fileDragStart: 'dsh-desktop:file-drag-start',
+diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
+index 6b4e989..df1d15a 100644
+--- a/apps/desktop/src/preload-app.ts
++++ b/apps/desktop/src/preload-app.ts
+@@ -104,6 +104,11 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+   contextBridge.exposeInMainWorld('__DSH_DIRECTORY_PICKER__', {
+     pick: () => ipcRenderer.invoke(DESKTOP_IPC.directoryPick) as Promise<string | null>,
+   })
++  // The mediar dissect tool fills its reference-video path from this dialog; the Web build has no
++  // such global and keeps the typed path.
++  contextBridge.exposeInMainWorld('__MEDIAR_VIDEO_PICKER__', {
++    pick: () => ipcRenderer.invoke(DESKTOP_IPC.mediarVideoPick) as Promise<string | null>,
++  })
+   // The composer cites dropped, picked, and pasted files and folders that
+   // have a real path as `@path` references instead of uploading them; a
+   // File without one (pasted bytes) answers '' and uploads as before.
+diff --git a/apps/desktop/tests/directory-picker.spec.ts b/apps/desktop/tests/directory-picker.spec.ts
+index 2f4a9b4..553b74f 100644
+--- a/apps/desktop/tests/directory-picker.spec.ts
++++ b/apps/desktop/tests/directory-picker.spec.ts
+@@ -7,7 +7,7 @@ const electron = vi.hoisted(() => ({
+   showOpenDialog: vi.fn<(window: BrowserWindow, options: unknown) => Promise<OpenDialogReturnValue>>(),
+ }))
+ vi.mock('electron', () => ({ ipcMain: { handle: electron.handle }, dialog: electron }))
+-const { installDesktopDirectoryPicker } = await import('../src/directory-picker.ts')
++const { installDesktopDirectoryPicker, MEDIAR_VIDEO_EXTENSIONS } = await import('../src/directory-picker.ts')
+ 
+ beforeEach(() => { vi.resetAllMocks() })
+ 
+@@ -25,8 +25,10 @@ function fixture() {
+   installDesktopDirectoryPicker(() => current)
+   expect(electron.handle.mock.calls[0]?.[0]).toBe(DESKTOP_IPC.directoryPick)
+   const handler = electron.handle.mock.calls[0]![1]
++  expect(electron.handle.mock.calls[1]?.[0]).toBe(DESKTOP_IPC.mediarVideoPick)
++  const videoHandler = electron.handle.mock.calls[1]![1]
+   const event = { sender: window.webContents, senderFrame: frame } as unknown as IpcMainInvokeEvent
+-  return { window, frame, event, handler, detach: () => { current = undefined } }
++  return { window, frame, event, handler, videoHandler, detach: () => { current = undefined } }
+ }
+ 
+ describe('Desktop directory picker', () => {
+@@ -77,6 +79,24 @@ describe('Desktop directory picker', () => {
+     await expect(f.handler(f.event)).rejects.toThrow('unowned renderer')
+     f.detach()
+     await expect(f.handler(f.event)).rejects.toThrow('unowned renderer')
++    await expect(f.videoHandler(f.event)).rejects.toThrow('rejected video picker from an unowned renderer')
+     expect(electron.showOpenDialog).not.toHaveBeenCalled()
+   })
++
++  it('opens one file dialog for mediar reference videos with a video filter and an all-files filter', async () => {
++    const f = fixture()
++    let settle!: (value: OpenDialogReturnValue) => void
++    electron.showOpenDialog.mockImplementation(() => new Promise((resolve) => { settle = resolve }))
++    const first = f.videoHandler(f.event)
++    const second = f.videoHandler(f.event)
++    expect(electron.showOpenDialog).toHaveBeenCalledExactlyOnceWith(f.window, {
++      properties: ['openFile'],
++      filters: [{ name: '视频', extensions: [...MEDIAR_VIDEO_EXTENSIONS] }, { name: '所有文件', extensions: ['*'] }],
++    })
++    expect(MEDIAR_VIDEO_EXTENSIONS).toContain('mp4')
++    settle({ canceled: false, filePaths: ['/videos/爆款.mp4'] })
++    await expect(Promise.all([first, second])).resolves.toEqual(['/videos/爆款.mp4', '/videos/爆款.mp4'])
++    electron.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
++    await expect(f.videoHandler(f.event)).resolves.toBeNull()
++  })
+ })

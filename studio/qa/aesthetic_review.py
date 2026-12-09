@@ -1,0 +1,294 @@
+"""客户端本地音画指标采集与审片拼图执行器（评分准则、去 AI 味与六平台合规大脑位于云端 `cloud/brain/qa/`）。"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from studio import brain_client, ffmpeg_compat
+from studio.audio.audio_mix import measure_loudness
+from studio.qa.visual_audit import audit_manifest_media, compact_contact_sheet_jpg
+
+
+def check_platform_compliance(
+    *,
+    script_text: Optional[str] = None,
+    project_dir: Optional[Path] = None,
+    video_path: Optional[Path] = None,
+    platforms: Optional[List[str]] = None,
+    ocr_frames: bool = False,
+    sample_interval_s: float = 4.0,
+) -> Dict[str, Any]:
+    text = script_text
+    if text is None and project_dir:
+        sp = Path(project_dir) / "script.md"
+        if sp.is_file():
+            text = sp.read_text(encoding="utf-8")
+    return brain_client.check_compliance(script_text=text or "", platforms=platforms)
+
+
+def check_script_text(
+    script_text: str,
+    *,
+    minutes: Optional[float] = None,
+    pace: str = "A",
+    check_compliance: bool = True,
+    platforms: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    return brain_client.check_script(
+        script_text,
+        minutes=minutes,
+        pace=pace,
+        check_compliance=check_compliance,
+        platforms=platforms,
+    )
+
+
+def _ffprobe_json(video_path: Path) -> Dict[str, Any]:
+    r = ffmpeg_compat.run(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(video_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(r.stdout)
+
+
+def _measure_scene_lumas(video_path: Path, timestamps: List[float]) -> Dict[str, Any]:
+    """Sample per-scene mean grayscale luma (0..255) locally to detect bright↔dark flash cuts (G3)."""
+    if not timestamps:
+        return {}
+    lumas: List[float] = []
+    for t in timestamps:
+        try:
+            r = ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(video_path),
+                    "-frames:v", "1", "-vf", "scale=64:36,format=gray",
+                    "-f", "rawvideo", "-",
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            raw = r.stdout or b""
+            if r.returncode == 0 and raw:
+                lumas.append(round(sum(raw) / len(raw), 1))
+        except Exception:
+            continue
+    if not lumas:
+        return {}
+    sorted_l = sorted(lumas)
+    mid = len(sorted_l) // 2
+    luma_med = round((sorted_l[mid - 1] + sorted_l[mid]) / 2.0, 1) if len(sorted_l) % 2 == 0 else sorted_l[mid]
+    diffs = [round(abs(lumas[i + 1] - lumas[i]), 1) for i in range(len(lumas) - 1)]
+    jump_pairs = [
+        [i + 1, i + 2, d]
+        for i, d in enumerate(diffs)
+        if d >= 95.0
+    ]
+    return {
+        "scene_lumas": lumas,
+        "luma_median": luma_med,
+        "luma_range": round(max(lumas) - min(lumas), 1),
+        "max_adjacent_luma_jump": max(diffs, default=0.0),
+        "jump_pairs": jump_pairs,
+    }
+
+
+def _measure_static_ratio(video_path: Path, sample_fps: float = 2.0) -> Dict[str, Any]:
+    """使用本地 ffmpeg freezedetect 统计静止片段（视频不出本机）。"""
+    r = ffmpeg_compat.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostats",
+            "-i", str(video_path),
+            "-vf", f"fps={sample_fps},freezedetect=n=-50dB:d=0.6",
+            "-an", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    txt = r.stderr or ""
+    durs = [float(x) for x in re.findall(r"freeze_duration:\s*(\d+(?:\.\d+)?)", txt)]
+    total_freeze_s = sum(durs)
+    max_freeze_s = max(durs, default=0.0)
+    return {
+        "freeze_segments": len(durs),
+        "total_freeze_s": round(total_freeze_s, 2),
+        "max_freeze_s": round(max_freeze_s, 2),
+    }
+
+
+def build_contact_sheet(
+    video_path: Path,
+    out_png: Path,
+    timestamps: List[float],
+    labels: Optional[List[str]] = None,
+    thumb_w: int = 640,
+) -> Path:
+    """在本地用 ffmpeg 抽帧拼出带时间码的审片九宫格（视频不出本机）。"""
+    video_path = Path(video_path).resolve()
+    out_png = Path(out_png).resolve()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+
+    ts = timestamps[:9] if timestamps else [0.5]
+    n = len(ts)
+    cols = 3 if n >= 5 else (2 if n >= 2 else 1)
+    rows = math.ceil(n / cols)
+
+    with tempfile.TemporaryDirectory(prefix="mediar_grid_") as td:
+        tdir = Path(td)
+        thumbs: List[Path] = []
+        for idx, t in enumerate(ts):
+            tp = tdir / f"f_{idx:02d}.png"
+            lbl = (labels[idx] if labels and idx < len(labels) else f"{t:.1f}s")
+            safe_lbl = re.sub(r"[':\\]", " ", f"#{idx + 1} {t:.1f}s {lbl}")[:40]
+            vf = (
+                f"scale={thumb_w}:-2:flags=lanczos,"
+                f"drawbox=x=0:y=0:w=iw:h=34:color=black@0.68:t=fill"
+            )
+            cmd_dt = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{max(0.0, t):.3f}", "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", vf + f",drawtext=text='{safe_lbl}':x=12:y=9:fontsize=18:fontcolor=white",
+                str(tp),
+            ]
+            r = ffmpeg_compat.run(cmd_dt, capture_output=True)
+            if r.returncode != 0 or not tp.is_file():
+                ffmpeg_compat.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{max(0.0, t):.3f}", "-i", str(video_path),
+                        "-frames:v", "1",
+                        "-vf", f"scale={thumb_w}:-2:flags=lanczos",
+                        str(tp),
+                    ],
+                    check=True,
+                )
+            thumbs.append(tp)
+
+        pad_n = cols * rows - len(thumbs)
+        if pad_n > 0 and thumbs:
+            blank = tdir / "blank.png"
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(thumbs[-1]),
+                    "-vf", "geq=r=20:g=20:b=22",
+                    "-frames:v", "1",
+                    str(blank),
+                ],
+                capture_output=True,
+            )
+            pad_src = blank if blank.is_file() else thumbs[-1]
+            for _ in range(pad_n):
+                thumbs.append(pad_src)
+
+        if len(thumbs) == 1:
+            shutil.copyfile(thumbs[0], out_png)
+            return out_png
+        inputs: List[str] = []
+        for tp in thumbs:
+            inputs += ["-i", str(tp)]
+        stack_in = "".join(f"[{i}:v]" for i in range(len(thumbs)))
+        layout_parts: List[str] = []
+        for idx in range(len(thumbs)):
+            r_i, c_i = divmod(idx, cols)
+            x_expr = "0" if c_i == 0 else "+".join(f"w{c}" for c in range(c_i))
+            y_expr = "0" if r_i == 0 else "+".join(f"h{r * cols}" for r in range(r_i))
+            layout_parts.append(f"{x_expr}_{y_expr}")
+        fc = f"{stack_in}xstack=inputs={len(thumbs)}:layout={'|'.join(layout_parts)}:fill=0x111111[grid]"
+        ffmpeg_compat.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", fc, "-map", "[grid]", str(out_png)],
+            check=True,
+        )
+    return out_png
+
+
+def review_video(
+    video_path: Path,
+    *,
+    manifest_path: Optional[Path] = None,
+    out_grid: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """本地提取技术指标与审片拼图，交由云端大脑执行完播与审美综合评分。"""
+    vp = Path(video_path).resolve()
+    if not vp.is_file():
+        raise FileNotFoundError(f"视频文件不存在：{vp}")
+
+    probe = _ffprobe_json(vp)
+    v_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "video"]
+    a_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+    if not v_streams:
+        raise RuntimeError(f"文件没有视频轨：{vp}")
+
+    vs = v_streams[0]
+    width = int(vs.get("width", 0))
+    height = int(vs.get("height", 0))
+    dur = float(probe.get("format", {}).get("duration") or vs.get("duration") or 0.0)
+    has_audio = len(a_streams) > 0
+
+    manifest: Optional[Dict[str, Any]] = None
+    mp = Path(manifest_path) if manifest_path else (vp.parent / "studio_manifest.json")
+    if mp.is_file():
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = None
+
+    loudness = measure_loudness(vp) if has_audio else None
+    motion = _measure_static_ratio(vp)
+
+    timestamps: List[float] = []
+    labels: List[str] = []
+    if manifest and isinstance(manifest.get("scenes"), list) and manifest["scenes"]:
+        scenes = manifest["scenes"]
+        sampled = scenes
+        if len(scenes) > 9:
+            idxs = sorted({round(i * (len(scenes) - 1) / 8) for i in range(9)})
+            sampled = [scenes[i] for i in idxs]
+        for s in sampled:
+            t0 = float(s.get("timeline_start_s", 0.0))
+            sd = float(s.get("duration_s", 3.0))
+            sample_t = min(max(0.1, dur - 0.15), t0 + sd * 0.68)
+            timestamps.append(round(sample_t, 2))
+            labels.append(str(s.get("template_id") or s.get("id") or "")[:18])
+    else:
+        count = min(6, max(2, int(round(dur / 4.5))))
+        for i in range(count):
+            t = (i + 0.5) * dur / count
+            timestamps.append(round(min(max(0.1, t), max(0.1, dur - 0.1)), 2))
+            labels.append(f"S{i + 1}")
+
+    grid_path = Path(out_grid) if out_grid else (vp.parent / f"{vp.stem}_review_grid.png")
+    build_contact_sheet(vp, grid_path, timestamps, labels)
+    grid_jpg = compact_contact_sheet_jpg(grid_path)
+    media_audit = audit_manifest_media(manifest)
+    visual_continuity = _measure_scene_lumas(vp, timestamps)
+
+    size_mb = round(vp.stat().st_size / (1024 * 1024), 2) if vp.is_file() else 0.0
+    probe_info = {
+        "video": str(vp),
+        "width": width,
+        "height": height,
+        "duration_s": round(dur, 2),
+        "has_audio": has_audio,
+        "size_mb": size_mb,
+        "loudness": loudness,
+        "motion": motion,
+        "media_audit": media_audit,
+        "visual_continuity": visual_continuity,
+        "contact_sheet": str(grid_path),
+        "contact_sheet_jpg": str(grid_jpg),
+    }
+    res = brain_client.score_video_review(probe_info, manifest=manifest)
+    if grid_jpg.is_file():
+        res.setdefault("contact_sheet_jpg", str(grid_jpg))
+    return res

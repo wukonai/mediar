@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mediar-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Core & MCP Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            plat: linux-x64
+          - os: macos-15-intel
+            plat: mac-x64
+          - os: windows-latest
+            plat: win-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build & self-check mediar-core CN release bundle
+        run: |
+          python -X utf8 -I packaging/build.py core --platform ${{ matrix.plat }} --release --edition cn --out dist-ci
+      - name: Run open-core unit & MCP contract tests
+        run: |
+          python -X utf8 -I scripts/ci/test_tiers.py
+          python -X utf8 -I scripts/ci/test_dist_bundle.py
+          python -X utf8 -I scripts/ci/test_mcp_install.py
+          python -X utf8 -I scripts/ci/test_mediar_mcp.py
+          python -X utf8 -I scripts/ci/test_shell_brand.py

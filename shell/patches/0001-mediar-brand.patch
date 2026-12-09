@@ -1,0 +1,128 @@
+mediar 品牌：桌面壳加第三个品牌 MEDIAR_BRAND，JARVIS_BRAND=mediar 选中（mediar 开发文档 S-5）。
+对 urjarvis bb116d3329d6，由 mediar 的 shell/make_desktop.py 打在覆盖树里的 apps/desktop 副本上，urjarvis 检出不改。
+
+diff --git a/apps/desktop/src/jarvis-brand.ts b/apps/desktop/src/jarvis-brand.ts
+index 7ed97de..3a75dc4 100644
+--- a/apps/desktop/src/jarvis-brand.ts
++++ b/apps/desktop/src/jarvis-brand.ts
+@@ -15,7 +15,7 @@
+ 
+ /** One complete product identity the shell can present. */
+ export interface DesktopBrand {
+-  readonly id: 'jarvis' | 'upstream'
++  readonly id: 'jarvis' | 'upstream' | 'mediar'
+   /** Name the operating system shows: install folder, Start menu, Dock, uninstall list, installer pages. */
+   readonly productName: string
+   /** ASCII executable and bundle file name; undefined keeps electron-builder's productName default. */
+@@ -93,6 +93,35 @@ export const JARVIS_BRAND: DesktopBrand = Object.freeze({
+   nativeWelcome: false,
+ })
+ 
++/**
++ * mediar identity (mediar patch shell/patches/0001-mediar-brand.patch, not part of the zero line).
++ * mediar is the standalone video-editing product built on this shell; `JARVIS_BRAND=mediar` selects it.
++ * Application ID, scheme, artifact prefix, home and user-data directories differ from URJARVIS and
++ * DeepSeek Harness, so all three install side by side. The mediar shell and mediar plugins are not
++ * profile bundles: the mediar runtime adds them to the Desktop profile as ordinary plugins.
++ * `company` and the update feed are placeholders until the owner names them (mediar decision record).
++ */
++export const MEDIAR_BRAND: DesktopBrand = Object.freeze({
++  id: 'mediar',
++  productName: 'mediar',
++  executableName: 'mediar',
++  applicationName: 'mediar App',
++  displayName: 'mediar',
++  displayNameZh: 'mediar',
++  company: 'mediar',
++  copyrightHolder: 'mediar',
++  appId: 'cn.mediar.app',
++  protocolScheme: 'mediar',
++  artifactPrefix: 'mediar',
++  homeDirName: '.mediar-app',
++  bundles: Object.freeze(['@urjarvis/dsh-jarvis-bundle']),
++  updateOrigin: 'https://download.mediar.invalid',
++  updatePathPrefix: 'downloads/mediar',
++  commandOwner: 'mediarApp',
++  bootWordmark: 'mediar',
++  nativeWelcome: false,
++})
++
+ /** The identity upstream DeepSeek Harness ships, kept so upstream tests and comparisons stay exact. */
+ export const UPSTREAM_BRAND: DesktopBrand = Object.freeze({
+   id: 'upstream',
+@@ -115,7 +144,7 @@ export const UPSTREAM_BRAND: DesktopBrand = Object.freeze({
+   nativeWelcome: true,
+ })
+ 
+-/** Environment variable that selects a brand explicitly: `jarvis` or `upstream`. */
++/** Environment variable that selects a brand explicitly: `jarvis`, `mediar` or `upstream`. */
+ export const BRAND_ENV = 'JARVIS_BRAND'
+ 
+ type BrandEnvironment = Readonly<Record<string, string | undefined>>
+@@ -128,14 +157,15 @@ function processEnvironment(): BrandEnvironment | undefined {
+ /**
+  * Select the identity for this process.
+  * @param env - Environment to read; defaults to `process.env` when the runtime has one.
+- * @returns `JARVIS_BRAND` when set, otherwise upstream under Vitest and URJARVIS everywhere else.
++ * @returns The brand `JARVIS_BRAND` names when set, otherwise upstream under Vitest and URJARVIS everywhere else.
+  */
+ export function activeDesktopBrand(env: BrandEnvironment | undefined = processEnvironment()): DesktopBrand {
+   const selected = env?.[BRAND_ENV]
+   if (selected === 'jarvis') return JARVIS_BRAND
+   if (selected === 'upstream') return UPSTREAM_BRAND
++  if (selected === 'mediar') return MEDIAR_BRAND
+   if (selected !== undefined && selected !== '') {
+-    throw new Error(`${BRAND_ENV} must be "jarvis" or "upstream", not "${selected}"`)
++    throw new Error(`${BRAND_ENV} must be "jarvis", "mediar" or "upstream", not "${selected}"`)
+   }
+   const underVitest = env?.VITEST !== undefined && env.VITEST !== ''
+   return underVitest ? UPSTREAM_BRAND : JARVIS_BRAND
+diff --git a/apps/desktop/tests/jarvis-brand.spec.ts b/apps/desktop/tests/jarvis-brand.spec.ts
+index aa9fcbd..9118090 100644
+--- a/apps/desktop/tests/jarvis-brand.spec.ts
++++ b/apps/desktop/tests/jarvis-brand.spec.ts
+@@ -14,6 +14,7 @@ import {
+   brandInstallerTexts,
+   desktopCopyright,
+   JARVIS_BRAND,
++  MEDIAR_BRAND,
+   renameProduct,
+   UPSTREAM_BRAND,
+ } from '../src/jarvis-brand.ts'
+@@ -35,7 +36,7 @@ describe('brand selection', () => {
+     expect(activeDesktopBrand({ VITEST: 'true', JARVIS_BRAND: '' })).toBe(UPSTREAM_BRAND)
+     expect(activeDesktopBrand({ VITEST: 'true', JARVIS_BRAND: 'jarvis' })).toBe(JARVIS_BRAND)
+     expect(activeDesktopBrand({ JARVIS_BRAND: 'upstream' })).toBe(UPSTREAM_BRAND)
+-    expect(() => activeDesktopBrand({ JARVIS_BRAND: 'deepseek' })).toThrow('JARVIS_BRAND must be "jarvis" or "upstream"')
++    expect(() => activeDesktopBrand({ JARVIS_BRAND: 'deepseek' })).toThrow('JARVIS_BRAND must be "jarvis", "mediar" or "upstream"')
+   })
+ 
+   it('reads the process environment by default', () => {
+@@ -64,6 +65,27 @@ describe('brand selection', () => {
+   })
+ })
+ 
++describe('mediar brand', () => {
++  it('is selected only by name and keeps every identifier apart from URJARVIS and DeepSeek Harness', () => {
++    expect(activeDesktopBrand({ JARVIS_BRAND: 'mediar' })).toBe(MEDIAR_BRAND)
++    expect(activeDesktopBrand({ VITEST: 'true', JARVIS_BRAND: 'mediar' })).toBe(MEDIAR_BRAND)
++    expect(MEDIAR_BRAND).toMatchObject({
++      productName: 'mediar', executableName: 'mediar', applicationName: 'mediar App', appId: 'cn.mediar.app',
++      protocolScheme: 'mediar', artifactPrefix: 'mediar', homeDirName: '.mediar-app', commandOwner: 'mediarApp',
++      bootWordmark: 'mediar', nativeWelcome: false, bundles: ['@urjarvis/dsh-jarvis-bundle'],
++    })
++    for (const other of [JARVIS_BRAND, UPSTREAM_BRAND]) {
++      for (const key of ['appId', 'protocolScheme', 'artifactPrefix', 'homeDirName', 'applicationName', 'commandOwner'] as const) {
++        expect(MEDIAR_BRAND[key]).not.toBe(other[key])
++      }
++    }
++    expect(applyBrandHome({}, MEDIAR_BRAND, '/home/u')).toBe(join('/home/u', '.mediar-app'))
++    expect(renameProduct('关于 DeepSeek Harness', MEDIAR_BRAND.displayNameZh)).toBe('关于 mediar')
++    expect(brandInstallerTexts({ welcome: 'Welcome to DeepSeek Harness' }, MEDIAR_BRAND)).toEqual({ welcome: 'Welcome to mediar' })
++    expect(desktopCopyright(MEDIAR_BRAND, 2026)).toBe('Copyright © 2026 mediar')
++  })
++})
++
+ describe('sign-in', () => {
+   it("skips DeepSeek's welcome and account for URJARVIS only", () => {
+     expect(JARVIS_BRAND.nativeWelcome).toBe(false)

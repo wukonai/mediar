@@ -1,0 +1,890 @@
+"""从 0 出片（mediar Studio 的本机一半）。
+
+``create_video`` 只接 plan_video 排好的逐词导演规格（一个场景，template_id 是 FE_12–FE_21 之一）：
+  1. 官网证据在本机截图、证据图按规格取景；口播视频自带的人声取出来当成片人声；要配音时按服务配置合成，再按逐字时间重排画面
+  2. 云端归一化规格、签 plan_token，本机按单次任务取渲染层，ffmpeg 剪实拍 + 无头 Chrome 画字和证据，合成 1080p
+  3. 配乐铺底、响度标准化，出 MP4、可编辑的 FilmCraft 工程（有编辑器时）、studio_manifest.json 和审片总览图
+``rerender_scene`` 改一个场景的参数后只重渲这一段再重新合成。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from studio import ffmpeg_compat
+from studio import REPO_ROOT, brain_client
+from studio.audio.audio_mix import mix_studio_audio
+from studio.engines.footage_edit import render_footage_edit_batch
+from studio.qa.aesthetic_review import review_video
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", (text or "mediar_video").strip()).strip("_")
+    return s[:48] or "mediar_video"
+
+
+def _render_scenes_batch(
+    scenes: List[Dict[str, Any]],
+    style: Dict[str, Any],
+    work_dir: Path,
+    fps: int = 30,
+    concurrency: int = 3,
+    plan_token: Optional[str] = None,
+) -> List[Path]:
+    """渲染逐词导演的场景（引擎 footage_edit，FE_12–FE_21），别的模板不认。"""
+    bad = [f"{sc.get('id')}（{sc.get('template_id')}）" for sc in scenes if sc.get("engine") != "footage_edit"]
+    if bad:
+        raise ValueError(
+            "出片只认逐词导演的原语 FE_12–FE_21，这些场景不是：" + "、".join(bad)
+            + "。请先调 plan_video，把它返回的 draft_spec 原样交给 create_video"
+        )
+    return render_footage_edit_batch(scenes, style, work_dir, fps=fps, concurrency=concurrency, plan_token=plan_token)
+
+
+_VALID_XFADES = frozenset({
+    "fade", "fadeblack", "fadewhite", "dissolve", "wipeleft", "wiperight",
+    "wipeup", "wipedown", "slideleft", "slideright", "slideup", "slidedown",
+    "smoothleft", "smoothright", "smoothup", "smoothdown", "circleopen", "circleclose",
+})
+
+
+def _concat_with_xfade(
+    clips: List[Path],
+    durations: List[float],
+    out_video: Path,
+    *,
+    transition: str = "cut",
+    transition_s: float = 0.0,
+    scene_transitions: Optional[List[Optional[Dict[str, Any]]]] = None,
+    fps: int = 30,
+) -> Tuple[Path, List[float], float]:
+    """Stitch scene clips supporting mixed per-scene transitions (hard cuts `cut`/0s + xfade)."""
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    if len(clips) == 1:
+        shutil.copy2(clips[0], out_video)
+        return out_video, [0.0], round(durations[0], 3)
+
+    # Resolve per-boundary (transition_name, transition_dur_s) for i = 1..N-1
+    cuts: List[Tuple[str, float]] = []
+    for i in range(1, len(clips)):
+        ov = scene_transitions[i] if (scene_transitions and i < len(scene_transitions) and isinstance(scene_transitions[i], dict)) else None
+        raw_tr = str((ov.get("transition") if ov and ov.get("transition") is not None else transition) or "cut").strip().lower()
+        raw_td = float(ov["duration_s"]) if (ov and ov.get("duration_s") is not None) else float(transition_s)
+        if raw_tr in ("cut", "hard_cut", "none", "") or raw_td <= 0.02:
+            cuts.append(("cut", 0.0))
+        else:
+            tr_name = raw_tr if raw_tr in _VALID_XFADES else "fade"
+            max_td = min(durations[i - 1], durations[i]) * 0.35
+            cuts.append((tr_name, round(min(raw_td, max_td), 3)))
+
+    # Fast exact concat path when every boundary is a hard cut
+    if all(tr == "cut" or td <= 0.02 for tr, td in cuts):
+        starts: List[float] = []
+        acc = 0.0
+        for d in durations:
+            starts.append(round(acc, 3))
+            acc += d
+        inputs: List[str] = []
+        filters: List[str] = []
+        for i, c in enumerate(clips):
+            inputs += ["-i", str(c)]
+            filters.append(f"[{i}:v]fps={fps},format=yuv420p,setpts=PTS-STARTPTS[v{i}]")
+        concat_in = "".join(f"[v{i}]" for i in range(len(clips)))
+        filters.append(f"{concat_in}concat=n={len(clips)}:v=1:a=0[vout]")
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                *inputs,
+                "-filter_complex", ";".join(filters),
+                "-map", "[vout]",
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-movflags", "+faststart",
+                str(out_video),
+            ],
+            check=True,
+        )
+        return out_video, starts, round(acc, 3)
+
+    inputs = []
+    for c in clips:
+        inputs += ["-i", str(c)]
+
+    filters = []
+    for i in range(len(clips)):
+        filters.append(f"[{i}:v]fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
+
+    starts = [0.0]
+    cur_label = "[v0]"
+    cur_dur = durations[0]
+    for i in range(1, len(clips)):
+        tr_name, td = cuts[i - 1]
+        nxt = f"[x{i}]" if i < len(clips) - 1 else "[vout]"
+        if tr_name == "cut" or td <= 0.02:
+            starts.append(round(cur_dur, 3))
+            filters.append(f"{cur_label}[v{i}]concat=n=2:v=1:a=0,settb=AVTB{nxt}")
+            cur_dur = cur_dur + durations[i]
+        else:
+            offset = max(0.05, cur_dur - td)
+            starts.append(round(offset, 3))
+            filters.append(f"{cur_label}[v{i}]xfade=transition={tr_name}:duration={td:.3f}:offset={offset:.3f}{nxt}")
+            cur_dur = offset + durations[i]
+        cur_label = nxt
+
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            *inputs,
+            "-filter_complex", ";".join(filters),
+            "-map", "[vout]",
+            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            "-movflags", "+faststart",
+            str(out_video),
+        ],
+        check=True,
+    )
+    return out_video, starts, round(cur_dur, 3)
+
+
+def _try_build_fcproj(
+    scenes: List[Dict[str, Any]],
+    clips: List[Path],
+    durations: List[float],
+    audio_path: Optional[Path],
+    out_fcproj: Path,
+    *,
+    title: str,
+    ratio: str,
+    fps: int = 30,
+    voice_stem: Optional[Path] = None,
+    bed_stem: Optional[Path] = None,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Assemble a true multi-track FilmCraft `.fcproj` (V1 base/footage, V2 transparent RGBA overlays, A1 voice, A2 BGM+SFX)."""
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import fcmcp  # type: ignore
+    except Exception:
+        return None, {}
+
+    # Resolve CLI cleanly via unified mediar-runtime locator
+    from studio.runtime import resolve_filmcraft_cli
+
+    cli_path = resolve_filmcraft_cli()
+    if not cli_path or not os.path.isfile(cli_path):
+        return None, {}
+
+    w, h = (1920, 1080) if ratio == "16x9" else (1080, 1920)
+    tpf = fcmcp.TICKS // fps
+    out_fcproj.parent.mkdir(parents=True, exist_ok=True)
+    log_dir = out_fcproj.parent / "_studio_cache" / "fc_logs"
+    prev_cli = fcmcp.CLI
+    try:
+        fcmcp.CLI = cli_path
+        # Resolve per-scene V1 base & optional V2 transparent RGBA overlay
+        v1_paths: List[Path] = []
+        v2_paths: List[Optional[Path]] = []
+        for sc, fallback_clip in zip(scenes, clips):
+            tr = sc.get("tracks") or {}
+            p1 = Path(tr["v1"]) if tr.get("v1") else fallback_clip
+            p2 = Path(tr["v2"]) if tr.get("v2") else None
+            if p1.is_file() and p2 and p2.is_file():
+                v1_paths.append(p1.resolve())
+                v2_paths.append(p2.resolve())
+            else:
+                v1_paths.append(fallback_clip.resolve())
+                v2_paths.append(None)
+
+        with fcmcp.FilmCraft(str(log_dir), log_name="fc_build.jsonl") as fc:
+            fc.run("file.newSequence", name=title, width=w, height=h, fps=fps, sampleRate=48000, video=2, audio=2)
+            v1_items = fc.run("file.import", paths=[str(p) for p in v1_paths])["items"]
+            v2_nonnull = [(idx, p) for idx, p in enumerate(v2_paths) if p is not None]
+            v2_item_map: Dict[int, Any] = {}
+            if v2_nonnull:
+                imp_v2 = fc.run("file.import", paths=[str(p) for _, p in v2_nonnull])["items"]
+                for (idx, _), item_id in zip(v2_nonnull, imp_v2):
+                    v2_item_map[idx] = item_id
+
+            a1_path = voice_stem if (voice_stem and voice_stem.is_file()) else None
+            a2_path = bed_stem if (bed_stem and bed_stem.is_file()) else None
+            if a1_path is None and a2_path is None and audio_path and audio_path.is_file():
+                a1_path = audio_path
+            a1_item = fc.run("file.import", paths=[str(a1_path.resolve())])["items"][0] if a1_path else None
+            a2_item = fc.run("file.import", paths=[str(a2_path.resolve())])["items"][0] if a2_path else None
+
+            cursor_f = 0
+            v2_placed = 0
+            for idx, (item_id, dur) in enumerate(zip(v1_items, durations)):
+                nf = max(1, int(round(dur * fps)))
+                res = fc.run(
+                    "timeline.place",
+                    item=item_id,
+                    track="V1",
+                    time=cursor_f * tpf,
+                    sourceIn=0,
+                    duration={"frame": nf},
+                    audio=False,
+                )
+                if idx > 0 and res.get("clips"):
+                    try:
+                        fc.run("sequence.applyVideoTransition", clip=res["clips"][0], effect="cross_dissolve", frames=8, edge="in", align="center")
+                    except Exception:
+                        pass
+                if idx in v2_item_map:
+                    fc.run(
+                        "timeline.place",
+                        item=v2_item_map[idx],
+                        track="V2",
+                        time=cursor_f * tpf,
+                        sourceIn=0,
+                        duration={"frame": nf},
+                        audio=False,
+                    )
+                    v2_placed += 1
+                cursor_f += nf
+
+            if a1_item is not None:
+                fc.run(
+                    "timeline.place",
+                    item=a1_item,
+                    track="A1",
+                    time=0,
+                    sourceIn=0,
+                    duration={"frame": cursor_f},
+                )
+            if a2_item is not None:
+                fc.run(
+                    "timeline.place",
+                    item=a2_item,
+                    track="A2",
+                    time=0,
+                    sourceIn=0,
+                    duration={"frame": cursor_f},
+                )
+            fc.run("file.save", path=str(out_fcproj.resolve()))
+        summary = {
+            "v1_clips": len(v1_items),
+            "v2_overlays": v2_placed,
+            "a1_voice": str(a1_path.resolve()) if a1_path else None,
+            "a2_bed": str(a2_path.resolve()) if a2_path else None,
+        }
+        return str(out_fcproj.resolve()), summary
+    except Exception:
+        return None, {}
+    finally:
+        fcmcp.CLI = prev_cli
+
+
+def _assemble_and_master(
+    manifest: Dict[str, Any],
+    work_dir: Path,
+    out_dir: Path,
+) -> Dict[str, Any]:
+    style = manifest["style_config"]
+    scenes = manifest["scenes"]
+    fps = int(manifest.get("fps", 30))
+    ratio = manifest["ratio"]
+    title = manifest["title"]
+    slug = _slug(title)
+
+    clips = [work_dir / "scenes" / f"{sc['id']}.mp4" for sc in scenes]
+    durations = [float(sc["duration_s"]) for sc in scenes]
+
+    trans_s = float(manifest.get("transition_s", style.get("transition_s", 0.0)))
+    trans_name = str(manifest.get("transition") or style.get("transition") or "cut")
+    scene_transitions = [
+        (
+            {"transition": sc.get("transition_in"), "duration_s": sc.get("transition_s")}
+            if (sc.get("transition_in") is not None or sc.get("transition_s") is not None)
+            else None
+        )
+        for sc in scenes
+    ]
+    silent_mp4 = work_dir / f"{slug}_video_only.mp4"
+    _, starts, total_dur = _concat_with_xfade(
+        clips,
+        durations,
+        silent_mp4,
+        transition=trans_name,
+        transition_s=trans_s,
+        scene_transitions=scene_transitions,
+        fps=fps,
+    )
+
+    for sc, st in zip(scenes, starts):
+        sc["timeline_start_s"] = st
+    manifest["total_duration_s"] = total_dur
+
+    is_silent = bool(manifest.get("silent", False))
+    final_mp4 = out_dir / f"{slug}.mp4"
+    audio_wav: Optional[Path] = None
+    audio_info: Dict[str, Any] = {"ok": True, "silent": True, "duration_s": total_dur}
+
+    if is_silent:
+        shutil.copy2(silent_mp4, final_mp4)
+    else:
+        # SFX schedule: only what the scene spec asks for explicitly (no automatic whoosh on transitions)
+        sfx_events: List[Dict[str, Any]] = []
+        if manifest.get("sfx", True):
+            sfx_prof = style.get("sfx_profile") or {}
+            default_gain = float(sfx_prof.get("gain_db", -12.0))
+            for idx, sc in enumerate(scenes):
+                t0 = float(sc["timeline_start_s"])
+                if sc.get("sfx"):
+                    sfx_events.append({"at_s": t0 + (0.08 if idx == 0 else 0.14), "sfx": sc["sfx"], "gain_db": default_gain})
+                for extra in sc.get("sfx_events") or []:
+                    sfx_events.append({
+                        "at_s": t0 + float(extra.get("at_s", 0.0)),
+                        "sfx": str(extra.get("sfx") or "tick_mech"),
+                        "gain_db": float(extra.get("gain_db", default_gain - 1.5)),
+                    })
+
+        audio_wav = work_dir / f"{slug}_master.wav"
+        default_lufs = float(manifest.get("lufs_target") or style.get("lufs_target") or (-12.5 if ratio == "9x16" else -15.7))
+        default_lra = manifest.get("lra_target") or style.get("lra_target")
+        default_bgm_rel = float(manifest.get("bgm_rel_db") or style.get("bgm_rel_db") or -16.5)
+        audio_info = mix_studio_audio(
+            audio_wav,
+            total_dur,
+            voice_path=Path(manifest["voiceover"]) if manifest.get("voiceover") else None,
+            bgm_path=Path(manifest["bgm"]) if manifest.get("bgm") else None,
+            bgm_mood=str(manifest.get("bgm_mood") or style.get("bgm_mood") or "apple_clean"),
+            bgm_rel_db=default_bgm_rel,
+            lufs_target=default_lufs,
+            lra_target=float(default_lra) if default_lra is not None else None,
+            sfx_events=sfx_events,
+            sfx_gain_db=float((style.get("sfx_profile") or {}).get("gain_db", -12.0)),
+            duck_bgm=bool(manifest.get("duck_bgm", False)),
+            drop_events=list(manifest.get("drop_events") or []),
+            work_dir=work_dir / "audio_work",
+        )
+
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(silent_mp4),
+                "-i", str(audio_wav),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                "-shortest",
+                "-movflags", "+faststart",
+                str(final_mp4),
+            ],
+            check=True,
+        )
+
+    # Collect per-scene DOM layout QA (both Engine A `issues` and Engine S `hits`)
+    layout_issues: Dict[str, Any] = {}
+    qa_dir = work_dir / "scene_qa"
+    for sc in scenes:
+        qp = qa_dir / f"{sc['id']}_layout.json"
+        if qp.is_file():
+            try:
+                qd = json.loads(qp.read_text(encoding="utf-8"))
+                hits = qd.get("issues") or qd.get("hits")
+                if hits:
+                    layout_issues[sc["id"]] = hits
+            except Exception:
+                pass
+
+    stems = audio_info.get("stems") or {}
+    fcproj_path, fcproj_tracks = _try_build_fcproj(
+        scenes,
+        clips,
+        durations,
+        audio_wav,
+        out_dir / f"{slug}.fcproj",
+        title=title,
+        ratio=ratio,
+        fps=fps,
+        voice_stem=Path(stems["voice"]) if stems.get("voice") else None,
+        bed_stem=Path(stems["bed"]) if stems.get("bed") else None,
+    )
+
+    manifest["outputs"] = {
+        "mp4": str(final_mp4.resolve()),
+        "audio_master": str(audio_wav.resolve()) if audio_wav else None,
+        "fcproj": fcproj_path,
+        "fcproj_tracks": fcproj_tracks,
+    }
+    manifest["audio"] = audio_info
+    manifest["layout_issues"] = layout_issues
+
+    manifest_file = out_dir / "studio_manifest.json"
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    qa_report = review_video(final_mp4, manifest_path=manifest_file, out_grid=out_dir / f"{slug}_review_grid.png")
+
+    return {
+        "ok": qa_report["ok"],
+        "title": title,
+        "style": style["id"],
+        "ratio": ratio,
+        "duration_s": total_dur,
+        "scene_count": len(scenes),
+        "mp4": str(final_mp4.resolve()),
+        "fcproj": fcproj_path,
+        "fcproj_tracks": fcproj_tracks,
+        "manifest": str(manifest_file.resolve()),
+        "contact_sheet": qa_report["contact_sheet"],
+        **({"contact_sheet_jpg": qa_report["contact_sheet_jpg"]} if qa_report.get("contact_sheet_jpg") else {}),
+        "audio": audio_info,
+        "layout_issues": layout_issues,
+        "qa": qa_report,
+    }
+
+
+_HYPIT_FE_IDS = frozenset({
+    "FE_12_evidence_over_presenter",
+    "FE_13_vertical_shell_presenter",
+    "FE_14_whiteboard_progressive",
+    "FE_15_meme_essay_stream",
+    "FE_16_cinema_letterbox_commentary",
+    "FE_17_screen_demo_zoom",
+    "FE_18_product_spec_compare",
+    "FE_19_tactics_telestrator",
+    "FE_20_dual_speaker_podcast",
+    "FE_21_cinematic_vlog_coach",
+})
+
+
+def _rescale_hypit_scene_timings(scene: Dict[str, Any], old_dur: float, new_dur: float) -> None:
+    """Proportionally rescale time-anchored FE_12..FE_21 props/captions/sfx when TTS changes scene duration."""
+    if old_dur <= 0.1 or new_dur <= 0.1 or abs(new_dur - old_dur) < 0.08:
+        return
+    ratio_s = new_dur / old_dur
+
+    def _scale_items(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            for k in ("t0", "t1", "at_s"):
+                if it.get(k) is not None:
+                    it[k] = round(float(it[k]) * ratio_s, 3)
+            for sub_k in ("cards", "items", "cells"):
+                _scale_items(it.get(sub_k))
+            if isinstance(it.get("right"), dict) and it["right"].get("t0") is not None:
+                it["right"]["t0"] = round(float(it["right"]["t0"]) * ratio_s, 3)
+
+    props = scene.get("props")
+    if isinstance(props, dict):
+        for list_k in ("events", "chapters", "boards", "outline", "zoom_events", "workout_steps", "mode_segments"):
+            _scale_items(props.get(list_k))
+        if isinstance(props.get("cut_times_s"), list):
+            props["cut_times_s"] = [round(float(x) * ratio_s, 3) for x in props["cut_times_s"]]
+    _scale_items(scene.get("sfx_events"))
+    _scale_items(scene.get("captions"))
+
+
+def _retime_scene_to_words(scene: Dict[str, Any], words: List[Dict[str, Any]], *, offset_s: float, duration_s: float) -> Optional[Dict[str, Any]]:
+    """配音出来以后，把这个场景里带锚点的时间（卡片、证据窗、镜头切点、字幕行）换成「念到那个字」的时刻。
+
+    ``words`` 是配音给的逐词时间（整条配音的时间轴），``offset_s`` 是这个场景在配音里的起点。
+    场景没有锚点、或者这份逐词时间对不上稿子时返回 None，由调用方按比例拉伸兜底。
+    """
+    from studio import anchors
+
+    text = str(scene.get("anchor_text") or "")
+    if not text or not words or not anchors.has_anchors(scene):
+        return None
+    local: List[Dict[str, Any]] = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        txt = w.get("text") if w.get("text") is not None else w.get("word")
+        try:
+            w0 = float(w.get("start", w.get("t0")))
+            w1 = float(w.get("end", w.get("t1", w0)))
+        except (TypeError, ValueError):
+            continue
+        local.append({"text": txt, "start": w0 - offset_s, "end": w1 - offset_s})
+    table = anchors.build_char_table(text, words=local)
+    if table.get("source") != "words":
+        return None
+    changed = anchors.resolve_anchors(scene, table["times"], duration_s=duration_s)
+    if not changed:
+        return None
+    return {"fields": changed, "coverage": table.get("coverage"), "speech_end_s": table.get("speech_end_s")}
+
+
+def _voice_from_media(src: Any, out_wav: Path) -> Optional[Path]:
+    """只给了口播视频、没另给配音：把视频里的人声取成 wav 当成片的人声（在本机做，素材不外传）。"""
+    path = Path(str(src or "")).expanduser()
+    if not path.is_file():
+        return None
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ffmpeg_compat.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(path.resolve()),
+                "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+                str(out_wav),
+            ],
+            check=True, capture_output=True,
+        )
+    except Exception:
+        return None
+    return out_wav if out_wav.is_file() and out_wav.stat().st_size > 4096 else None
+
+
+def _materialize_web_evidence(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Capture live official webpage screenshots for any `evidence_urls` on spec or FE_12..FE_21 scenes.
+
+    事件自己写了 ``url`` 的，只贴那个网址截到的图；没写网址的空位才按顺序分。同一张截图不重复贴。
+    """
+    raw_urls: List[Any] = list(spec.get("evidence_urls") or [])
+    for sc in spec.get("scenes") or []:
+        if isinstance(sc, dict) and isinstance(sc.get("props"), dict):
+            for u in sc["props"].get("evidence_urls") or []:
+                if u not in raw_urls:
+                    raw_urls.append(u)
+    if not raw_urls:
+        return spec, []
+
+    from studio.research.web_evidence import capture_web_evidence
+
+    ev_dir = work_dir / "web_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    captured: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_urls[:6]):
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            sel = item.get("selector")
+            hl = item.get("highlight_text")
+            dom = item.get("domain")
+        else:
+            url = str(item or "").strip()
+            sel, hl, dom = None, None, None
+        if not url.startswith(("http://", "https://")):
+            continue
+        out_png = ev_dir / f"web_evidence_{idx + 1:02d}.png"
+        try:
+            res = capture_web_evidence(url, out_png, selector=sel, highlight_text=hl)
+            if res.get("ok") and out_png.is_file():
+                captured.append({
+                    "ok": True,
+                    "url": url,
+                    "img": str(out_png.resolve()),
+                    "domain": dom or res.get("domain") or url,
+                })
+        except Exception as exc:
+            captured.append({"ok": False, "url": url, "error": str(exc)})
+
+    good_imgs = [c for c in captured if c.get("ok") and c.get("img")]
+    if not good_imgs:
+        return spec, captured
+
+    spec_out = json.loads(json.dumps(spec, ensure_ascii=False))
+    by_url = {c["url"]: c for c in good_imgs}
+    used_urls: set = set()
+
+    def _slots(props: Dict[str, Any]) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for list_k in ("events", "boards", "zoom_events"):
+            arr = props.get(list_k)
+            if isinstance(arr, list):
+                rows.extend(ev for ev in arr if isinstance(ev, dict) and "img" in ev and not ev.get("img"))
+        return rows
+
+    def _paste(ev: Dict[str, Any], pick: Dict[str, Any]) -> None:
+        ev["img"] = pick["img"]
+        if not ev.get("domain"):
+            ev["domain"] = pick["domain"]
+        used_urls.add(pick["url"])
+
+    fe_scenes = [sc for sc in spec_out.get("scenes") or [] if isinstance(sc, dict) and sc.get("template_id") in _HYPIT_FE_IDS]
+    # 第一遍：事件点名了网址的，只认那个网址（截失败就空着，不拿别的页面顶）
+    for sc in fe_scenes:
+        for ev in _slots(sc.setdefault("props", {})):
+            want = str(ev.get("url") or "").strip()
+            if want and want in by_url:
+                _paste(ev, by_url[want])
+    # 第二遍：没点名网址的空位，按顺序分还没用过的截图
+    spare = [c for c in good_imgs if c["url"] not in used_urls]
+    for sc in fe_scenes:
+        for ev in _slots(sc["props"]):
+            if str(ev.get("url") or "").strip() or not spare:
+                continue
+            _paste(ev, spare.pop(0))
+    for c in captured:
+        if c.get("ok"):
+            c["used"] = c["url"] in used_urls
+    return spec_out, captured
+
+
+def _apply_evidence_focus(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """事件带 ``focus`` 的证据图，按它裁出要给人看的那一块（裁好的图放缓存目录，原图不动）。"""
+    from studio import evidence_focus
+
+    scenes = spec.get("scenes")
+    if not isinstance(scenes, list):
+        return spec, []
+    wants = any(
+        isinstance(ev, dict) and isinstance(ev.get("focus"), dict) and ev.get("img")
+        for sc in scenes if isinstance(sc, dict) and isinstance(sc.get("props"), dict)
+        for list_k in evidence_focus.EVENT_LISTS
+        for ev in (sc["props"].get(list_k) or []) if isinstance(sc["props"].get(list_k), list)
+    )
+    if not wants:
+        return spec, []
+    spec_out = json.loads(json.dumps(spec, ensure_ascii=False))
+    notes = evidence_focus.apply_to_spec(spec_out, work_dir / "evidence_focus")
+    return spec_out, notes
+
+
+def create_video(
+    spec: Dict[str, Any],
+    out_dir: Path,
+    *,
+    concurrency: int = 3,
+) -> Dict[str, Any]:
+    """一条逐词导演规格（plan_video 的 draft_spec）→ 1080p MP4 + .fcproj + 审片总览图。"""
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir / "_studio_cache"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Auto-materialize any live official webpage `evidence_urls` into crisp 2x highlighted PNGs
+    spec, web_evidence_meta = _materialize_web_evidence(spec, work_dir)
+
+    # 证据图按规格写的取景裁好（没写就原样用）；要在取 raw_scenes 之前做，后面渲染用的是裁好的那份
+    spec, evidence_focus_meta = _apply_evidence_focus(spec, work_dir)
+
+    raw_scenes = spec.get("scenes")
+    if not isinstance(raw_scenes, list) or not raw_scenes:
+        raise ValueError("spec.scenes 必须是非空数组（至少 1 个场景）")
+
+    # 口播视频自带人声（规划时没另给配音）：取出来当成片的人声
+    voice_meta: Optional[Dict[str, Any]] = None
+    if spec.get("voice_from_media") and not spec.get("voiceover") and not spec.get("silent") and not isinstance(spec.get("tts"), dict):
+        got_wav = _voice_from_media(spec["voice_from_media"], work_dir / "voice_from_media.wav")
+        if got_wav is not None:
+            spec = dict(spec, voiceover=str(got_wav))
+            voice_meta = {"source": "talking_head", "media": Path(str(spec["voice_from_media"])).name}
+        else:
+            voice_meta = {"source": "talking_head", "error": "口播视频里没有取到声音，成片没有人声"}
+
+    # Optional pluggable TTS synthesis (BYOK / Jarvis / local_say) when scenes carry `narration` and no `voiceover` yet
+    tts_meta: Optional[Dict[str, Any]] = None
+    tts_cfg = spec.get("tts")
+    if isinstance(tts_cfg, dict) and not spec.get("voiceover") and not spec.get("silent"):
+        narr_segs = [
+            {"id": str(rs.get("id") or f"s{i + 1:02d}"), "text": str(rs.get("narration") or rs.get("script") or "").strip()}
+            for i, rs in enumerate(raw_scenes)
+        ]
+        if any(s["text"] for s in narr_segs):
+            from studio.providers.tts import synthesize_voice
+
+            auto_wav = work_dir / "auto_voiceover.wav"
+            tts_res = synthesize_voice(
+                out_path=auto_wav,
+                segments=[s for s in narr_segs if s["text"]],
+                provider_config=tts_cfg,
+                speed=float(tts_cfg.get("speed") or 1.0),
+                language=str(tts_cfg.get("language") or "zh"),
+                gap_s=float(tts_cfg.get("gap_s") if tts_cfg.get("gap_s") is not None else 0.16),
+            )
+            spec = dict(spec, voiceover=tts_res["audio_path"])
+            tts_meta = {
+                "provider": tts_res["provider"],
+                "config_source": tts_res["config_source"],
+                "words_path": tts_res["words_path"],
+                "timing_source": tts_res["timing_source"],
+                "duration_s": tts_res["duration_s"],
+            }
+            if tts_cfg.get("auto_align_duration", True):
+                seg_map = {s["id"]: s for s in tts_res.get("segments") or []}
+                words_by_scene: Dict[str, List[Dict[str, Any]]] = {}
+                for w_tok in tts_res.get("words") or []:
+                    wsid = str(w_tok.get("scene_id") or "")
+                    if wsid:
+                        words_by_scene.setdefault(wsid, []).append(w_tok)
+                # Scene length = distance to the next voice segment (+ the crossfade overlap, 0 for hard cuts),
+                # so hard-cut scenes stay locked to the voice instead of drifting by a fixed pad per scene.
+                trans_pad = float(spec["transition_s"]) if spec.get("transition_s") is not None else 0.0
+                seg_order = sorted((s for s in tts_res.get("segments") or [] if s.get("id")), key=lambda s: float(s.get("start") or 0.0))
+                next_start = {a["id"]: float(b.get("start") or 0.0) for a, b in zip(seg_order, seg_order[1:])}
+                ratio_hint = str(spec.get("ratio") or "9x16")
+                updated_scenes: List[Dict[str, Any]] = []
+                for i, rs in enumerate(raw_scenes):
+                    rs_copy = dict(rs)
+                    sid = str(rs_copy.get("id") or f"s{i + 1:02d}")
+                    seg_info = seg_map.get(sid)
+                    if seg_info:
+                        seg_start = float(seg_info.get("start") or 0.0)
+                        seg_dur = float(seg_info["duration_s"])
+                        first = bool(seg_order) and seg_order[0]["id"] == sid
+                        span = (next_start[sid] - (0.0 if first else seg_start)) if sid in next_start else (seg_dur + 0.25)
+                        old_dur = float(rs_copy.get("duration_s") or 0.0)
+                        new_dur = round(max(1.8, span + trans_pad), 2)
+                        rs_copy["duration_s"] = new_dur
+                        if rs_copy.get("template_id") in _HYPIT_FE_IDS:
+                            # 规格带逐词锚点：画面和字幕跟「念到那个字」走；没有锚点或对不上稿子才按比例拉伸
+                            retimed = _retime_scene_to_words(
+                                rs_copy, words_by_scene.get(sid) or [],
+                                offset_s=(0.0 if first else seg_start), duration_s=new_dur,
+                            )
+                            if retimed is not None:
+                                tts_meta.setdefault("retimed", {})[sid] = retimed
+                            else:
+                                _rescale_hypit_scene_timings(rs_copy, old_dur, new_dur)
+                                if words_by_scene.get(sid):
+                                    # Drop synthetic caption timing so word-timed TTS cues below rebuild exact lip/word sync
+                                    rs_copy.pop("captions", None)
+                        # Build word-timed short captions directly from TTS words when caller didn't pass multi-cue captions
+                        if not rs_copy.get("captions") and words_by_scene.get(sid):
+                            def _pick_caption_highlight(text_s: str, explicit_s: str = "") -> str:
+                                if explicit_s and explicit_s in text_s:
+                                    return explicit_s
+                                m_hl = re.search(r"\d+(?:\.\d+)?(?:元|块|万|亿|倍|%|％|分钱)|[一二两三四五六七八九十百千万亿]+(?:元|块|万|亿|倍|分钱)", text_s)
+                                return m_hl.group(0) if m_hl else ""
+                            raw_src_txt = str(rs_copy.get("caption") or rs_copy.get("narration") or rs_copy.get("script") or "").strip()
+                            explicit_hl = str(rs_copy.get("caption_highlight") or "")
+                            if raw_src_txt:
+                                clauses = [c.strip() for c in re.split(r"[，。！？；、：,;!?\n]+", raw_src_txt) if c.strip()]
+                                max_c = 10 if ratio_hint == "9x16" else 16
+                                unit_orphans = set("倍元块万亿%％年月天个家人次")
+                                wrapped: List[str] = []
+                                for cl in clauses:
+                                    cur_cl = cl
+                                    while len(cur_cl) > max_c:
+                                        cut_i = max_c - 1
+                                        if cur_cl[cut_i - 1].isascii() and (cur_cl[cut_i - 1].isalnum() or cur_cl[cut_i - 1] in "._+-") and cur_cl[cut_i].isascii() and (cur_cl[cut_i].isalnum() or cur_cl[cut_i] in "._+-%"):
+                                            s_tok = cut_i
+                                            while s_tok > 0 and cur_cl[s_tok - 1].isascii() and (cur_cl[s_tok - 1].isalnum() or cur_cl[s_tok - 1] in "._+-"):
+                                                s_tok -= 1
+                                            e_tok = cut_i
+                                            while e_tok < len(cur_cl) and cur_cl[e_tok].isascii() and (cur_cl[e_tok].isalnum() or cur_cl[e_tok] in "._+-%"):
+                                                e_tok += 1
+                                            if s_tok >= 3:
+                                                cut_i = s_tok
+                                            elif e_tok <= min(len(cur_cl) - 1, max_c + 2):
+                                                cut_i = e_tok
+                                        if 0 < cut_i < len(cur_cl) and cur_cl[cut_i] in unit_orphans and cut_i + 1 <= len(cur_cl):
+                                            cut_i += 1
+                                        head_part = cur_cl[:cut_i].strip()
+                                        tail_part = cur_cl[cut_i:].strip()
+                                        if not tail_part:
+                                            break
+                                        wrapped.append(head_part)
+                                        cur_cl = tail_part
+                                    if cur_cl:
+                                        if wrapped and ((len(cur_cl) == 1 and len(wrapped[-1]) + 1 <= max_c + 2) or (len(cur_cl) <= 3 and len(wrapped[-1]) + len(cur_cl) + 1 <= max_c + 1)):
+                                            sep = "" if (wrapped[-1][-1].isdigit() or cur_cl[0] in unit_orphans) else " "
+                                            wrapped[-1] = f"{wrapped[-1]}{sep}{cur_cl}".strip()
+                                        else:
+                                            wrapped.append(cur_cl)
+                                sc_words = words_by_scene[sid]
+                                if wrapped and sc_words:
+                                    tot_chars = max(1, sum(len(re.sub(r"\s+", "", x)) for x in wrapped))
+                                    w_idx = 0
+                                    cues: List[Dict[str, Any]] = []
+                                    for c_idx, c_txt in enumerate(wrapped):
+                                        share = len(re.sub(r"\s+", "", c_txt)) / tot_chars
+                                        take = max(1, int(round(share * len(sc_words))))
+                                        chunk = sc_words[w_idx : w_idx + take] if c_idx < len(wrapped) - 1 else sc_words[w_idx:]
+                                        w_idx += len(chunk)
+                                        if not chunk:
+                                            t0_c = cues[-1]["t1"] if cues else 0.05
+                                            t1_c = min(seg_dur, t0_c + max(0.35, seg_dur * share))
+                                        else:
+                                            t0_c = max(0.04, float(chunk[0]["start"]) - seg_start)
+                                            t1_c = max(t0_c + 0.18, float(chunk[-1]["end"]) - seg_start)
+                                        cue_obj: Dict[str, Any] = {"t0": round(t0_c, 3), "t1": round(t1_c, 3), "text": c_txt}
+                                        hl = _pick_caption_highlight(c_txt, explicit_hl)
+                                        if hl:
+                                            cue_obj["highlight"] = hl
+                                        cues.append(cue_obj)
+                                    if cues:
+                                        cues[0]["t0"] = 0.05
+                                        cues[-1]["t1"] = round(max(cues[-1]["t0"] + 0.25, rs_copy["duration_s"] - 0.06), 3)
+                                        rs_copy["captions"] = cues
+                    updated_scenes.append(rs_copy)
+                raw_scenes = updated_scenes
+
+    norm_bundle = brain_client.normalize_spec(spec, assigned_scenes=raw_scenes)
+    style = norm_bundle["style"]
+    ratio = norm_bundle["ratio"]
+    fps = int(spec.get("fps") or 30)
+    title = str(spec.get("title") or "mediar 作品").strip()
+    scenes = norm_bundle["scenes"]
+    default_cap_style = norm_bundle["default_caption_style"]
+    default_top_banner = spec.get("top_banner")
+    _render_scenes_batch(scenes, style, work_dir, fps=fps, concurrency=concurrency, plan_token=norm_bundle.get("plan_token"))
+
+    manifest: Dict[str, Any] = {
+        "schema": "mediar.studio-manifest/1",
+        "title": title,
+        "platform": str(spec.get("platform") or ("douyin" if ratio == "9x16" else "bilibili")),
+        "playbook": spec.get("playbook"),
+        "style": style["id"],
+        "style_config": style,
+        "ratio": ratio,
+        "fps": fps,
+        "silent": bool(spec.get("silent", False)),
+        "caption_style": default_cap_style,
+        "top_banner": default_top_banner,
+        "lufs_target": spec.get("lufs_target") or style.get("lufs_target"),
+        "lra_target": spec.get("lra_target") or style.get("lra_target"),
+        "bgm_rel_db": spec.get("bgm_rel_db") or style.get("bgm_rel_db"),
+        "voiceover": str(Path(spec["voiceover"]).resolve()) if spec.get("voiceover") else None,
+        "tts_meta": tts_meta,
+        "bgm": str(Path(spec["bgm"]).resolve()) if spec.get("bgm") else None,
+        "bgm_mood": spec.get("bgm_mood") or style.get("bgm_mood"),
+        "duck_bgm": bool(spec.get("duck_bgm", False)),
+        "drop_events": list(spec.get("drop_events") or []),
+        "rehook_schedule": list(spec.get("rehook_schedule") or []),
+        "sfx": spec.get("sfx", True) is not False,
+        "transition": spec.get("transition") or style.get("transition", "cut"),
+        "transition_s": float(spec["transition_s"]) if "transition_s" in spec else float(style.get("transition_s", 0.0)),
+        "scenes": scenes,
+    }
+    res = _assemble_and_master(manifest, work_dir, out_dir)
+    if web_evidence_meta:
+        res["web_evidence"] = web_evidence_meta
+    if voice_meta:
+        res["voice"] = voice_meta
+    if evidence_focus_meta:
+        res["evidence_focus"] = evidence_focus_meta
+    if tts_meta and tts_meta.get("retimed"):
+        res["retimed_to_voice"] = tts_meta["retimed"]
+    return res
+
+
+def rerender_scene(
+    project_dir: Path,
+    scene_id: str,
+    updates: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Parametrically update ONE scene (text/props/template/style/duration/caption) and rebuild only that scene."""
+    out_dir = Path(project_dir).resolve()
+    manifest_file = out_dir / "studio_manifest.json"
+    if not manifest_file.is_file():
+        raise FileNotFoundError(f"找不到 studio_manifest.json：{manifest_file}（请给 create_video 的输出目录）")
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    work_dir = out_dir / "_studio_cache"
+
+    norm_rr = brain_client.normalize_rerender_scene(manifest, scene_id, updates)
+    target_idx = int(norm_rr["target_idx"])
+    style = norm_rr["style_config"]
+    manifest["style"] = norm_rr["style_id"]
+    manifest["style_config"] = style
+    normalized = norm_rr["normalized_scene"]
+    manifest["scenes"][target_idx] = normalized
+
+    # Re-render ONLY this one scene!
+    _render_scenes_batch([normalized], style, work_dir, fps=int(manifest.get("fps", 30)), concurrency=1, plan_token=norm_rr.get("plan_token"))
+    res = _assemble_and_master(manifest, work_dir, out_dir)
+    res["rerendered_scene"] = normalized["id"]
+    return res

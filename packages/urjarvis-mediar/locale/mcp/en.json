@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "mediar MCP Server",
+    "description": "Connects the mediar-mcp process to provide video creation, dissection, and editing tools."
+  }
+}

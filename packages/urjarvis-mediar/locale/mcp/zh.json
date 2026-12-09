@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "mediar 工具服务（MCP）",
+    "description": "连接 mediar-mcp 进程，向智能体提供视频创作、拆解与剪辑工具。"
+  }
+}

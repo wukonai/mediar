@@ -1,0 +1,711 @@
+#!/usr/bin/env node
+/**
+ * chrome_html_renderer.mjs — 零外部依赖的确定性无头 Chromium 渲染器（静帧、逐帧动画、透明视频片段）
+ *
+ * 吸收自：
+ *   - heygen-com/hyperframes (Apache-2.0) & howseen-ai/claude-motion-design (MIT) 确定性 Chromium 旗标；
+ *   - Vincentwei1021/mg-styles-15 (MIT) `renderAt(t)` 逐帧寻址与 FFmpeg 管道直编码协议。
+ *
+ * 三种作业（jobs.json 里每项一种）：
+ *   1. HTML 静帧：`job.html` 或 `job.htmlPath` + `job.outPath`；
+ *   2. 模板静帧：`job.templateSpec` + `job.stageShell`（模板页地址，同一个页面常驻复用）+ `job.outPath`；
+ *   3. 模板逐帧视频：`job.mode === "clip"`、`job.templateSpec`、`job.stageShell`、`job.fps`、`job.durationS`、`job.outVideo`。
+ * 模板页要提供 `window.__mediarConfigure(spec)`、`window.__mediarRenderAt(t)`，可选 `__mediarPreload`、`__mediarMeta`、`__mediarMotion`。
+ */
+
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+
+const WIN_DIRS = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean);
+const MEDIAR_HOME = process.env.MEDIAR_HOME || path.join(os.homedir(), ".mediar");
+const CHROME_CANDIDATES = [
+  process.env.MEDIAR_CHROME_BIN,
+  process.env.CHROME_BIN,
+  process.env.MEDIAR_RUNTIME_ROOT ? path.join(process.env.MEDIAR_RUNTIME_ROOT, "chromium", "chrome") : null,
+  path.join(MEDIAR_HOME, "runtime", "chromium", "chrome"),
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ...WIN_DIRS.map((d) => path.win32.join(d, "Google", "Chrome", "Application", "chrome.exe")),
+  ...WIN_DIRS.map((d) => path.win32.join(d, "Microsoft", "Edge", "Application", "msedge.exe")),
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "google-chrome",
+  "chromium",
+  "chromium-browser",
+].filter(Boolean);
+
+// mediar 起这个脚本时（studio/ffmpeg_compat.py 的 child_env）给：MEDIAR_FFMPEG_BIN 用哪个 ffmpeg；MEDIAR_H264_ARGS 是这个
+// ffmpeg 没有 libx264（LGPL 版）时换上的 H.264 编码参数（JSON 数组），换的时候去掉 x264 专用的 -crf / -preset / -tune
+const FFMPEG_BIN = process.env.MEDIAR_FFMPEG_BIN || "ffmpeg";
+const H264_SWAP = (() => {
+  try {
+    const v = JSON.parse(process.env.MEDIAR_H264_ARGS || "null");
+    return Array.isArray(v) && v.length ? v.map(String) : null;
+  } catch {
+    return null;
+  }
+})();
+const X264_ONLY = new Set(["-crf", "-preset", "-tune", "-x264-params", "-x264opts"]);
+
+function fixH264(args) {
+  if (!H264_SWAP) return args;
+  const out = [];
+  let swapped = false;
+  for (let i = 0; i < args.length; i++) {
+    if ((args[i] === "-c:v" || args[i] === "-vcodec") && args[i + 1] === "libx264") {
+      out.push(...H264_SWAP);
+      i++;
+      swapped = true;
+    } else out.push(args[i]);
+  }
+  if (!swapped) return args;
+  const kept = [];
+  for (let i = 0; i < out.length; i++) {
+    if (X264_ONLY.has(out[i])) i++;
+    else kept.push(out[i]);
+  }
+  return kept;
+}
+
+async function resolveChromeBinary() {
+  for (const cand of CHROME_CANDIDATES) {
+    if (path.isAbsolute(cand)) {
+      try {
+        await fs.access(cand);
+        return cand;
+      } catch {
+        // continue
+      }
+    } else {
+      return cand;
+    }
+  }
+  throw new Error("未检测到 Google Chrome 或 Chromium，请设置环境变量 CHROME_BIN");
+}
+
+class CDPConnection {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", () => resolve());
+      this.ws.addEventListener("error", (err) => reject(err));
+    });
+    this.ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) {
+          reject(new Error(`CDP Error (${msg.error.code}): ${msg.error.message}`));
+        } else {
+          resolve(msg.result);
+        }
+      }
+    });
+  }
+
+  async send(method, params = {}, sessionId = undefined) {
+    await this.ready;
+    const id = this.nextId++;
+    const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function launchHeadlessChrome(chromeBin, userDataDir) {
+  const gpuArgs = process.platform === "darwin" ? ["--use-angle=metal"] : [];
+  const args = [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-gpu-sandbox",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--force-color-profile=srgb",
+    "--font-render-hinting=none",
+    "--disable-lcd-text",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--allow-file-access-from-files",
+    "--disable-crash-reporter",
+    "--disable-breakpad",
+    ...gpuArgs,
+    "about:blank",
+  ];
+
+  const proc = spawn(chromeBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderrBuf = "";
+    let done = false;
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); clearInterval(poll); fn(v); };
+    // 第一次起 Chrome（建字体缓存、慢电脑、CI 的冷启动）十几秒很常见，等 60 秒；超时把进程收掉，不留孤儿
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch (e) { /* 已经退出：没有要收的 */ }
+      finish(reject, new Error(`启动无头 Chrome 超时（60 秒），stderr: ${stderrBuf}`));
+    }, 60000);
+    // stderr 有时什么都不打（Windows 上常见）；Chrome 总会写 <user-data-dir>/DevToolsActivePort（端口 + 路径）
+    const poll = setInterval(async () => {
+      try {
+        const [port, wsPath] = (await fs.readFile(path.join(userDataDir, "DevToolsActivePort"), "utf-8")).split(/\r?\n/);
+        if (port && wsPath) finish(resolve, `ws://127.0.0.1:${port.trim()}${wsPath.trim()}`);
+      } catch (e) {
+        // 还没写出来
+      }
+    }, 100);
+
+    proc.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString();
+      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) finish(resolve, m[1]);
+    });
+    proc.on("exit", (code) => {
+      finish(reject, new Error(`Chrome 提前退出 code=${code}, stderr=${stderrBuf}`));
+    });
+  });
+
+  return { proc, wsUrl };
+}
+
+class WarmStageSession {
+  constructor(cdp) {
+    this.cdp = cdp;
+    this.targetId = null;
+    this.sessionId = null;
+    this.loadedShellPath = null;
+    this.curW = 0;
+    this.curH = 0;
+    this.curOmit = null;
+  }
+
+  async ensureShell(shellPath = null) {
+    if (!this.sessionId) {
+      const { targetId } = await this.cdp.send("Target.createTarget", { url: "about:blank" });
+      const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+      this.targetId = targetId;
+      this.sessionId = sessionId;
+      await this.cdp.send("Page.enable", {}, sessionId);
+      await this.cdp.send("Runtime.enable", {}, sessionId);
+    }
+    if (!shellPath) throw new Error("作业缺少 stageShell（模板页地址）");
+    const rawShell = shellPath;
+    const isHttp = /^https?:\/\//i.test(String(rawShell));
+    const targetShell = isHttp ? String(rawShell) : path.resolve(rawShell);
+    if (this.loadedShellPath !== targetShell) {
+      const shellUrl = isHttp ? targetShell : pathToFileURL(targetShell).href;
+      const nav = await this.cdp.send("Page.navigate", { url: shellUrl }, this.sessionId);
+      if (nav && nav.errorText) {
+        throw new Error(`无法加载渲染舞台 (${shellUrl}): ${nav.errorText}`);
+      }
+      await this.cdp.send(
+        "Runtime.evaluate",
+        {
+          awaitPromise: true,
+          expression: `
+            (async () => {
+              for (let i = 0; i < 200; i++) {
+                if (window.__mediarConfigure && window.__ready) break;
+                await new Promise(r => setTimeout(r, 15));
+              }
+              if (document.fonts && document.fonts.ready) await document.fonts.ready;
+              return true;
+            })()
+          `,
+        },
+        this.sessionId
+      );
+      this.loadedShellPath = targetShell;
+    }
+  }
+
+  async setViewport(width, height, deviceScaleFactor, omitBackground) {
+    if (this.curW !== width || this.curH !== height) {
+      await this.cdp.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width, height, deviceScaleFactor, mobile: false },
+        this.sessionId
+      );
+      this.curW = width;
+      this.curH = height;
+    }
+    if (this.curOmit !== omitBackground) {
+      await this.cdp.send(
+        "Emulation.setDefaultBackgroundColorOverride",
+        omitBackground ? { color: { r: 0, g: 0, b: 0, a: 0 } } : {},
+        this.sessionId
+      );
+      this.curOmit = omitBackground;
+    }
+  }
+
+  async renderTemplateStill(job) {
+    await this.ensureShell(job.stageShell);
+    const spec = job.templateSpec;
+    const width = Number(job.width || (spec.ratio === "16x9" ? 1920 : 1080));
+    const height = Number(job.height || (spec.ratio === "16x9" ? 1080 : 1920));
+    const dsf = Number(job.deviceScaleFactor || 1);
+    const omitBackground = Boolean(job.omitBackground ?? spec.omit_background);
+    const format = job.format || "png";
+    const quality = format === "jpeg" ? Number(job.quality || 92) : undefined;
+
+    await this.setViewport(width, height, dsf, omitBackground);
+
+    const specJson = JSON.stringify(spec);
+    const seekSec = typeof job.seekSec === "number" ? job.seekSec : Number(spec.duration_s || 3.0) * 0.82;
+    await this.cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        expression: `
+          (async () => {
+            if (window.__mediarPreload) await window.__mediarPreload(${specJson});
+            window.__mediarConfigure(${specJson});
+            window.__mediarRenderAt(${seekSec}, ${Number(spec.duration_s || 3.0)});
+            void document.body.offsetHeight;
+            await new Promise(r => setTimeout(r, 0));
+            return true;
+          })()
+        `,
+      },
+      this.sessionId
+    );
+
+    const shotParams = {
+      format,
+      omitBackground,
+      captureBeyondViewport: false,
+      clip: { x: 0, y: 0, width, height, scale: 1 },
+    };
+    if (quality !== undefined) shotParams.quality = quality;
+
+    const { data } = await this.cdp.send("Page.captureScreenshot", shotParams, this.sessionId);
+    const outPath = path.resolve(job.outPath);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.writeFile(outPath, Buffer.from(data, "base64"));
+
+    if (job.metaOutPath) {
+      const metaEval = await this.cdp.send(
+        "Runtime.evaluate",
+        {
+          returnByValue: true,
+          expression: `typeof window.__mediarMeta === "function" ? window.__mediarMeta() : null`,
+        },
+        this.sessionId
+      );
+      if (metaEval && metaEval.result && metaEval.result.value != null) {
+        const metaPath = path.resolve(job.metaOutPath);
+        await fs.mkdir(path.dirname(metaPath), { recursive: true });
+        await fs.writeFile(metaPath, JSON.stringify(metaEval.result.value, null, 2), "utf-8");
+      }
+    }
+    return outPath;
+  }
+
+  // 动效自检：配置舞台后在页内逐帧采样（不截图、不需要 ffmpeg），把事件统计写成 JSON
+  async renderTemplateMotion(job) {
+    await this.ensureShell(job.stageShell);
+    const spec = job.templateSpec;
+    const width = Number(job.width || (spec.ratio === "16x9" ? 1920 : 1080));
+    const height = Number(job.height || (spec.ratio === "16x9" ? 1080 : 1920));
+    const fps = Math.max(1, Number(job.fps || 30));
+    const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
+    await this.setViewport(width, height, 1, Boolean(job.omitBackground ?? spec.omit_background));
+    const specJson = JSON.stringify(spec);
+    const res = await this.cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `
+          (async () => {
+            if (window.__mediarPreload) await window.__mediarPreload(${specJson});
+            window.__mediarConfigure(${specJson});
+            return window.__mediarMotion(${durationS}, ${fps});
+          })()
+        `,
+      },
+      this.sessionId
+    );
+    if (res && res.exceptionDetails) {
+      const ex = res.exceptionDetails;
+      throw new Error(`motion audit failed: ${(ex.exception && ex.exception.description) || ex.text || "exception"}`);
+    }
+    const out = path.resolve(job.motionPath);
+    await fs.mkdir(path.dirname(out), { recursive: true });
+    await fs.writeFile(out, JSON.stringify(res.result.value), "utf-8");
+    return out;
+  }
+
+  async renderTemplateClip(job) {
+    await this.ensureShell(job.stageShell);
+    const spec = job.templateSpec;
+    const width = Number(job.width || (spec.ratio === "16x9" ? 1920 : 1080));
+    const height = Number(job.height || (spec.ratio === "16x9" ? 1080 : 1920));
+    const fps = Math.max(1, Number(job.fps || 30));
+    const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
+    const totalFrames = Math.max(1, Math.round(durationS * fps));
+    const omitBackground = Boolean(job.omitBackground ?? spec.omit_background);
+    const outVideo = path.resolve(job.outVideo || job.outPath);
+    await fs.mkdir(path.dirname(outVideo), { recursive: true });
+
+    const hasBg = Boolean(job.bgVideo);
+    const transparent = Boolean(omitBackground || hasBg || (typeof spec.canvas_alpha === "number" && spec.canvas_alpha < 1));
+    await this.setViewport(width, height, 1, transparent);
+    const clipSpecJson = JSON.stringify(spec);
+    await this.cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        expression: `
+          (async () => {
+            if (window.__mediarPreload) await window.__mediarPreload(${clipSpecJson});
+            window.__mediarConfigure(${clipSpecJson});
+            return true;
+          })()
+        `,
+      },
+      this.sessionId
+    );
+
+    const isAlphaMov = omitBackground && outVideo.toLowerCase().endsWith(".mov") && !hasBg;
+    const useProres = isAlphaMov && job.codec === "prores4444";
+    const useJpegPipe = !transparent && !isAlphaMov && !hasBg;
+    const outOverlayMov = hasBg && job.outOverlayMov ? path.resolve(job.outOverlayMov) : null;
+    if (outOverlayMov) await fs.mkdir(path.dirname(outOverlayMov), { recursive: true });
+    const ffArgs = [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...(hasBg ? ["-i", path.resolve(job.bgVideo)] : []),
+      "-f",
+      "image2pipe",
+      "-vcodec",
+      useJpegPipe ? "mjpeg" : "png",
+      "-framerate",
+      String(fps),
+      "-i",
+      "-",
+      ...(hasBg
+        ? [
+            "-filter_complex",
+            outOverlayMov
+              ? `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setsar=1[bg];[1:v]format=rgba,split=2[ov1][ov2];[bg][ov1]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]`
+              : `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setsar=1[bg];[bg][1:v]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]`,
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "17",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-movflags",
+            "+faststart",
+            outVideo,
+            ...(outOverlayMov ? ["-map", "[ov2]", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-qscale:v", "11", "-vendor", "apl0", outOverlayMov] : []),
+          ]
+        : useProres
+        ? ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vendor", "apl0", outVideo]
+        : isAlphaMov
+        ? ["-c:v", "png", "-pix_fmt", "rgba", outVideo]
+        : [
+            "-c:v",
+            "libx264",
+            "-crf",
+            "17",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-movflags",
+            "+faststart",
+            outVideo,
+          ]),
+    ];
+
+    const ff = spawn(FFMPEG_BIN, fixH264(ffArgs), { stdio: ["pipe", "inherit", "inherit"] });
+    const ffDone = new Promise((res, rej) =>
+      ff.on("close", (code) => (code === 0 ? res() : rej(new Error(`ffmpeg exited ${code}`))))
+    );
+
+    const qaFrame = Math.min(totalFrames - 1, Math.round(totalFrames * 0.72));
+    for (let f = 0; f < totalFrames; f++) {
+      const tSec = f / fps;
+      const frameRes = await this.cdp.send(
+        "Runtime.evaluate",
+        {
+          awaitPromise: true,
+          expression: `
+            (async () => {
+              window.__mediarRenderAt(${tSec.toFixed(5)}, ${durationS});
+              void document.body.offsetHeight;
+              return true;
+            })()
+          `,
+        },
+        this.sessionId
+      );
+      if (frameRes && frameRes.exceptionDetails) {
+        const ex = frameRes.exceptionDetails;
+        ff.stdin.end();
+        throw new Error(`Template render error (${spec.template_id} @ ${tSec.toFixed(2)}s): ${(ex.exception && ex.exception.description) || ex.text || "JS exception"}`);
+      }
+      if (job.qaPath && f === qaFrame) {
+        const qaRes = await this.cdp.send(
+          "Runtime.evaluate",
+          { returnByValue: true, expression: "window.__mediarLayoutCheck ? window.__mediarLayoutCheck() : {issues:[]}" },
+          this.sessionId
+        );
+        const qaOut = path.resolve(job.qaPath);
+        await fs.mkdir(path.dirname(qaOut), { recursive: true });
+        await fs.writeFile(qaOut, JSON.stringify(qaRes?.result?.value || { issues: [] }, null, 2), "utf-8");
+      }
+      const shotOpt = useJpegPipe
+        ? {
+            format: "jpeg",
+            quality: 96,
+            captureBeyondViewport: false,
+            clip: { x: 0, y: 0, width, height, scale: 1 },
+          }
+        : {
+            format: "png",
+            omitBackground: transparent,
+            captureBeyondViewport: false,
+            clip: { x: 0, y: 0, width, height, scale: 1 },
+          };
+      const { data } = await this.cdp.send("Page.captureScreenshot", shotOpt, this.sessionId);
+      const buf = Buffer.from(data, "base64");
+      if (!ff.stdin.write(buf)) {
+        await new Promise((r) => ff.stdin.once("drain", r));
+      }
+    }
+    ff.stdin.end();
+    await ffDone;
+    return outVideo;
+  }
+
+  async close() {
+    if (this.targetId) {
+      await this.cdp.send("Target.closeTarget", { targetId: this.targetId }).catch(() => {});
+      this.targetId = null;
+      this.sessionId = null;
+      this.loadedShellPath = null;
+    }
+  }
+}
+
+async function renderLegacyHtmlJob(cdp, job, scratchDir) {
+  const width = Number(job.width || 1080);
+  const height = Number(job.height || 1920);
+  const deviceScaleFactor = Number(job.deviceScaleFactor || 1);
+  const omitBackground = Boolean(job.omitBackground);
+  const format = job.format || "png";
+  const quality = format === "jpeg" ? Number(job.quality || 92) : undefined;
+
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+
+  try {
+    await cdp.send("Page.enable", {}, sessionId);
+    await cdp.send("Runtime.enable", {}, sessionId);
+    await cdp.send(
+      "Emulation.setDeviceMetricsOverride",
+      { width, height, deviceScaleFactor, mobile: false },
+      sessionId
+    );
+    if (omitBackground) {
+      await cdp.send(
+        "Emulation.setDefaultBackgroundColorOverride",
+        { color: { r: 0, g: 0, b: 0, a: 0 } },
+        sessionId
+      );
+    }
+
+    if (job.htmlPath) {
+      await cdp.send("Page.navigate", { url: pathToFileURL(path.resolve(job.htmlPath)).href }, sessionId);
+    } else if (job.html) {
+      const safeId = String(job.id || Math.random().toString(36).slice(2)).replace(/[^a-zA-Z0-9_-]/g, "_");
+      const tempHtmlFile = path.join(scratchDir, `${safeId}.html`);
+      await fs.writeFile(tempHtmlFile, job.html, "utf-8");
+      await cdp.send("Page.navigate", { url: pathToFileURL(tempHtmlFile).href }, sessionId);
+    } else {
+      throw new Error(`Job ${job.id || "?"} 缺少 templateSpec / html / htmlPath`);
+    }
+
+    const seekMs = typeof job.seekMs === "number" ? job.seekMs : null;
+    const seekSec = typeof job.seekSec === "number" ? job.seekSec : seekMs !== null ? seekMs / 1000 : null;
+
+    await cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        expression: `
+          (async () => {
+            if (document.fonts && document.fonts.ready) await document.fonts.ready;
+            const imgs = Array.from(document.images || []);
+            await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(r => {
+              img.onload = r; img.onerror = r;
+            })));
+            const tSec = ${seekSec !== null ? seekSec : "null"};
+            if (tSec !== null) {
+              if (typeof window.__mediarRenderAt === "function") await window.__mediarRenderAt(tSec);
+              else if (typeof window.renderAt === "function") await window.renderAt(tSec);
+              else if (typeof window.seek === "function") await window.seek(tSec);
+              if (document.getAnimations) {
+                for (const anim of document.getAnimations()) {
+                  try { anim.pause(); anim.currentTime = tSec * 1000; } catch {}
+                }
+              }
+            }
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return true;
+          })()
+        `,
+      },
+      sessionId
+    );
+
+    const shotParams = {
+      format,
+      omitBackground,
+      captureBeyondViewport: Boolean(job.captureBeyondViewport),
+      clip: { x: 0, y: 0, width, height, scale: 1 },
+    };
+    if (quality !== undefined) shotParams.quality = quality;
+
+    const { data } = await cdp.send("Page.captureScreenshot", shotParams, sessionId);
+    const outPath = path.resolve(job.outPath);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.writeFile(outPath, Buffer.from(data, "base64"));
+    return outPath;
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+function parseArgs(argv) {
+  const out = { jobs: "", concurrency: 6 };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--jobs" && argv[i + 1]) out.jobs = argv[++i];
+    else if (a === "--concurrency" && argv[i + 1]) out.concurrency = Math.max(1, Math.min(12, Number(argv[++i]) || 6));
+  }
+  return out;
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+  if (!args.jobs) {
+    console.error("用法: node chrome_html_renderer.mjs --jobs <jobs.json> [--concurrency 6]");
+    process.exit(2);
+  }
+
+  const raw = JSON.parse(await fs.readFile(path.resolve(args.jobs), "utf-8"));
+  const jobList = Array.isArray(raw) ? raw : raw.jobs || [];
+  if (!jobList.length) {
+    console.log("[chrome_html_renderer v6.13] 0 jobs, nothing to do.");
+    return;
+  }
+
+  const chromeBin = await resolveChromeBinary();
+  const tmpProfile = await fs.mkdtemp(path.join(os.tmpdir(), "mediar-chrome-stage-"));
+  const t0 = Date.now();
+  const { proc, wsUrl } = await launchHeadlessChrome(chromeBin, tmpProfile);
+  const cdp = new CDPConnection(wsUrl);
+
+  let idx = 0;
+  let completed = 0;
+  const errors = [];
+
+  async function worker() {
+    const warm = new WarmStageSession(cdp);
+    try {
+      while (true) {
+        const myIdx = idx++;
+        if (myIdx >= jobList.length) break;
+        const job = jobList[myIdx];
+        try {
+          if (job.templateSpec) {
+            if (job.mode === "clip") {
+              await warm.renderTemplateClip(job);
+            } else if (job.mode === "motion") {
+              await warm.renderTemplateMotion(job);
+            } else {
+              await warm.renderTemplateStill(job);
+            }
+          } else {
+            await renderLegacyHtmlJob(cdp, job, tmpProfile);
+          }
+          completed++;
+        } catch (err) {
+          errors.push({ id: job.id || myIdx, error: err.message });
+        }
+      }
+    } finally {
+      await warm.close();
+    }
+  }
+
+  try {
+    const workers = Array.from(
+      { length: Math.min(args.concurrency, jobList.length) },
+      () => worker()
+    );
+    await Promise.all(workers);
+  } finally {
+    cdp.close();
+    try { proc.stdout?.destroy(); } catch {}
+    try { proc.stderr?.destroy(); } catch {}
+    try { proc.kill("SIGTERM"); } catch {}
+    await new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.killed) {
+        const t = setTimeout(() => {
+          try { proc.kill("SIGKILL"); } catch {}
+          resolve();
+        }, 250);
+        proc.once("exit", () => { clearTimeout(t); resolve(); });
+      } else {
+        resolve();
+      }
+    });
+    await fs.rm(tmpProfile, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const elapsedS = ((Date.now() - t0) / 1000).toFixed(2);
+  if (errors.length) {
+    console.error(`[chrome_html_renderer v6.13] FAIL: ${errors.length}/${jobList.length} failed:`, errors.slice(0, 5));
+    process.exit(1);
+  }
+  console.log(`[chrome_html_renderer v6.13] OK: rendered ${completed}/${jobList.length} jobs in ${elapsedS}s`);
+  process.exit(0);
+}
+
+main().catch((err) => {
+  console.error("[chrome_html_renderer v6.13] Fatal:", err);
+  process.exit(1);
+});

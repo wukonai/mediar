@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- mediar 的临时标志（2026-11-28，占位）：负责人给了正式标志就换掉这个文件，再跑 editor/brand/make_brand.py -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a1f19"/>
+      <stop offset="1" stop-color="#120d0a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- 小写 m：三根竖、两道拱 -->
+  <path d="M146 306 V170 M146 216 a55 55 0 0 1 110 0 V306 M256 216 a55 55 0 0 1 110 0 V306"
+        fill="none" stroke="#ffffff" stroke-width="50" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 橙色的条：时间线上的一个片段（mediar 的重点色 #FF6A00） -->
+  <rect x="121" y="346" width="270" height="30" rx="15" fill="#FF6A00"/>
+</svg>

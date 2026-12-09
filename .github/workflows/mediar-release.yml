@@ -1,0 +1,825 @@
+name: Build Mediar Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish built installers & runtime components to a GitHub Release'
+        type: boolean
+        default: true
+        required: false
+      release_tag:
+        description: 'Release tag when create_release is true (defaults to v0.5.0)'
+        type: string
+        default: 'v0.5.0'
+        required: false
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release'
+        type: boolean
+        default: false
+        required: false
+      skip_native_components:
+        description: 'Skip FFmpeg & MediarCut compilation when packaging/components.json is already populated'
+        type: boolean
+        default: false
+        required: false
+      skip_macos_arm64:
+        description: 'Skip macOS arm64 desktop job (when built & notarized on native local Apple Silicon host)'
+        type: boolean
+        default: false
+        required: false
+      skip_windows_x64:
+        description: 'Skip Windows x64 desktop job (when already built and signed locally)'
+        type: boolean
+        default: false
+        required: false
+
+concurrency:
+  group: mediar-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+  DSH_GATE_CONCURRENCY: '2'
+  CARGO_TERM_COLOR: never
+  FFMPEG_VERSION: '9.1'
+  FFMPEG_URL: 'https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz'
+  FFMPEG_SHA256: '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433'
+
+jobs:
+  ffmpeg-macos:
+    name: Build LGPL FFmpeg (macOS arm64 & x64)
+    if: inputs.skip_native_components != true
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install nasm for x86_64 assembly
+        run: brew install nasm
+      - name: Restore cached LGPL FFmpeg builds
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/ffmpeg/built-*
+          key: mediar-ffmpeg-mac-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('packaging/ffmpeg/configure-mac.txt') }}
+      - name: Download & verify FFmpeg 9.1 source
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p work/ffmpeg && cd work/ffmpeg
+          curl -sSfL --retry 3 -o ffmpeg.tar.xz "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | shasum -a 256 -c -
+          for a in arm64 x64; do mkdir "src-$a" && tar xJf ffmpeg.tar.xz -C "src-$a" --strip-components=1; done
+      - name: Compile LGPL FFmpeg (arm64 & x86_64 VideoToolbox)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          common=$(cat packaging/ffmpeg/configure-mac.txt)
+          (cd work/ffmpeg/src-arm64 && ./configure $common --enable-cross-compile --target-os=darwin --arch=arm64 --cc="clang -arch arm64" || { tail -60 ffbuild/config.log; exit 1; })
+          (cd work/ffmpeg/src-x64 && ./configure $common --enable-cross-compile --target-os=darwin --arch=x86_64 --cc="clang -arch x86_64" || { tail -60 ffbuild/config.log; exit 1; })
+          for a in arm64 x64; do
+            (cd "work/ffmpeg/src-$a" && make -j4 >"../make-$a.log" 2>&1 || { tail -80 "../make-$a.log"; exit 1; })
+            mkdir -p "work/ffmpeg/built-$a"
+            (cd "work/ffmpeg/src-$a" && cp RELEASE config.h LICENSE.md COPYING.LGPLv2.1 ffmpeg ffprobe "../built-$a/")
+          done
+      - name: Package & verify LGPL FFmpeg macOS archives
+        run: |
+          set -euo pipefail
+          mkdir -p dist-ffmpeg-mac work/manifests
+          for a in arm64 x64; do
+            python3 -X utf8 -I packaging/build.py ffmpeg \
+              --platform "mac-$a" \
+              --src "work/ffmpeg/built-$a" \
+              --ffmpeg "work/ffmpeg/built-$a/ffmpeg" \
+              --ffprobe "work/ffmpeg/built-$a/ffprobe" \
+              --source-url "$FFMPEG_URL" \
+              --source-sha256 "$FFMPEG_SHA256" \
+              --base-url "https://mediar.wukonai.cn/downloads/runtime/ffmpeg/${FFMPEG_VERSION}" \
+              --manifest-out work/manifests/manifest-ffmpeg-mac.json \
+              --out dist-ffmpeg-mac
+          done
+          ls -lh dist-ffmpeg-mac work/manifests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-ffmpeg-macos
+          path: dist-ffmpeg-mac/*
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-ffmpeg-mac
+          path: work/manifests/manifest-ffmpeg-mac.json
+          if-no-files-found: error
+          retention-days: 30
+
+  ffmpeg-windows:
+    name: Build LGPL FFmpeg (Windows x64)
+    if: inputs.skip_native_components != true
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: >-
+            make diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: Restore cached LGPL FFmpeg build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/ffmpeg/built
+          key: mediar-ffmpeg-win-x64-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('packaging/ffmpeg/configure-win-x64.txt') }}
+      - name: Download & verify FFmpeg 9.1 source
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          mkdir -p work/ffmpeg && cd work/ffmpeg
+          curl -sSfL --retry 3 -o ffmpeg.tar.xz "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c -
+          mkdir src && tar xJf ffmpeg.tar.xz -C src --strip-components=1
+      - name: Compile LGPL FFmpeg (Windows x64 Media Foundation)
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd work/ffmpeg/src
+          ./configure $(cat ../../../packaging/ffmpeg/configure-win-x64.txt) || { tail -60 ffbuild/config.log; exit 1; }
+          grep -E "FFMPEG_LICENSE|FFMPEG_CONFIGURATION" config.h
+          make -j4 >../make.log 2>&1 || { tail -80 ../make.log; exit 1; }
+          mkdir -p ../built && cp RELEASE config.h LICENSE.md COPYING.LGPLv2.1 ffmpeg.exe ffprobe.exe ../built/
+      - name: Package & verify LGPL FFmpeg Windows archive
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist-ffmpeg-win work/manifests
+          python -X utf8 -I packaging/build.py ffmpeg \
+            --platform win-x64 \
+            --src work/ffmpeg/built \
+            --ffmpeg work/ffmpeg/built/ffmpeg.exe \
+            --ffprobe work/ffmpeg/built/ffprobe.exe \
+            --source-url "$FFMPEG_URL" \
+            --source-sha256 "$FFMPEG_SHA256" \
+            --base-url "https://mediar.wukonai.cn/downloads/runtime/ffmpeg/${FFMPEG_VERSION}" \
+            --manifest-out work/manifests/manifest-ffmpeg-win.json \
+            --out dist-ffmpeg-win
+          ls -lh dist-ffmpeg-win work/manifests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-ffmpeg-windows
+          path: dist-ffmpeg-win/*
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-ffmpeg-win
+          path: work/manifests/manifest-ffmpeg-win.json
+          if-no-files-found: error
+          retention-days: 30
+
+  mediarcut-macos:
+    name: Build & Notarize MediarCut (macOS Universal)
+    if: inputs.skip_native_components != true
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Checkout craft-fonts (OFL-1.1)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: baf0f2ccd1745893aa6337a35141ec12a23d4fc1
+          path: tools/craft-fonts
+      - name: Verify craft-fonts checksums
+        run: python3 -I scripts/fetch_craft_fonts.py --check tools/craft-fonts
+      - name: Install Rust universal targets
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            mediarcut/target
+          key: mediarcut-macos-universal-${{ hashFiles('mediarcut/Cargo.lock') }}-v1
+      - name: Import Apple Developer ID signing certificate & API key
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/mediarcut-signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "${MACOS_CERT_P12_BASE64}" | tr -d ' \n\r' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s\n' "${APPLE_API_KEY_P8}" > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 0600 "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+          security create-keychain -p "${KC_PASS}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN}"
+          security import "$RUNNER_TEMP/cert.p12" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN}"
+          security list-keychains -d user -s "${KEYCHAIN}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${KEYCHAIN}"
+          echo "MACOS_KEYCHAIN=${KEYCHAIN}" >> "$GITHUB_ENV"
+      - name: Build, sign, notarize & package MediarCut Universal DMG & runtime archives
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/tools/craft-fonts
+          CRAFT_FONTS_REQUIRED: '1'
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-mediarcut work/manifests
+          (
+            cd mediarcut
+            DIST="$PWD/../dist-mediarcut" bash packaging/macos/package.sh --arch universal
+          )
+          APP_PATH="mediarcut/target/macos-package/mediarcut.app"
+          CLI_PATH="mediarcut/target/macos-package/bin/filmcraft-cli"
+          for plat in mac-arm64 mac-x64; do
+            python3 -X utf8 -I packaging/build.py editor \
+              --platform "${plat}" \
+              --src mediarcut \
+              --cli "${CLI_PATH}" \
+              --fonts tools/craft-fonts \
+              --version "0.20.1-mediar.6" \
+              --base-url "https://mediar.wukonai.cn/downloads/runtime/editor-cli/0.20.1-mediar.6" \
+              --manifest-out work/manifests/manifest-editor-mac.json \
+              --out dist-mediarcut
+            python3 -X utf8 -I packaging/build.py editor \
+              --platform "${plat}" \
+              --src mediarcut \
+              --desktop "${APP_PATH}" \
+              --fonts tools/craft-fonts \
+              --version "0.20.1-mediar.6" \
+              --base-url "https://mediar.wukonai.cn/downloads/runtime/editor-desktop/0.20.1-mediar.6" \
+              --manifest-out work/manifests/manifest-editor-mac.json \
+              --out dist-mediarcut
+          done
+          ls -lh dist-mediarcut work/manifests
+      - name: Clean temporary signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/mediarcut-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediarcut-macos-universal
+          path: dist-mediarcut/*
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-editor-mac
+          path: work/manifests/manifest-editor-mac.json
+          if-no-files-found: error
+          retention-days: 30
+
+  mediarcut-windows:
+    name: Build MediarCut (Windows x64)
+    if: inputs.skip_native_components != true
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Checkout craft-fonts (OFL-1.1)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: baf0f2ccd1745893aa6337a35141ec12a23d4fc1
+          path: tools/craft-fonts
+      - name: Verify craft-fonts checksums
+        run: python -I scripts/fetch_craft_fonts.py --check tools/craft-fonts
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            mediarcut/target
+          key: mediarcut-win-x64-${{ hashFiles('mediarcut/Cargo.lock') }}-v1
+      - name: Build MediarCut Windows x64 binaries & runtime archives
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/tools/craft-fonts
+          CRAFT_FONTS_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          (cd mediarcut && cargo build --release --locked -p filmcraft -p filmcraft-cli)
+          mkdir -p dist-mediarcut-win work/manifests
+          python -X utf8 -I packaging/build.py editor \
+            --platform win-x64 \
+            --src mediarcut \
+            --cli mediarcut/target/release/filmcraft-cli.exe \
+            --fonts tools/craft-fonts \
+            --version "0.20.1-mediar.6" \
+            --base-url "https://mediar.wukonai.cn/downloads/runtime/editor-cli/0.20.1-mediar.6" \
+            --manifest-out work/manifests/manifest-editor-win.json \
+            --out dist-mediarcut-win
+          python -X utf8 -I packaging/build.py editor \
+            --platform win-x64 \
+            --src mediarcut \
+            --desktop mediarcut/target/release/filmcraft.exe \
+            --fonts tools/craft-fonts \
+            --version "0.20.1-mediar.6" \
+            --base-url "https://mediar.wukonai.cn/downloads/runtime/editor-desktop/0.20.1-mediar.6" \
+            --manifest-out work/manifests/manifest-editor-win.json \
+            --out dist-mediarcut-win
+          ls -lh dist-mediarcut-win work/manifests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediarcut-windows-x64
+          path: dist-mediarcut-win/*
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-editor-win
+          path: work/manifests/manifest-editor-win.json
+          if-no-files-found: error
+          retention-days: 30
+
+  core-and-plugin:
+    name: Build Mediar Core & Cordis Plugin (CN)
+    needs:
+      - ffmpeg-macos
+      - ffmpeg-windows
+      - mediarcut-macos
+      - mediarcut-windows
+    if: >-
+      always() && (
+        inputs.skip_native_components == true ||
+        (needs.ffmpeg-macos.result == 'success' &&
+         needs.ffmpeg-windows.result == 'success' &&
+         needs.mediarcut-macos.result == 'success' &&
+         needs.mediarcut-windows.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        if: inputs.skip_native_components != true
+        with:
+          pattern: manifest-*
+          path: work/manifests
+          merge-multiple: true
+      - name: Build sealed CN mediar-core archives & Cordis plugin tarball
+        run: |
+          set -euo pipefail
+          raw_tag="${{ github.ref_name }}"
+          if [[ "${raw_tag}" == v* ]]; then
+            ver="${raw_tag#v}"
+          else
+            inp="${{ inputs.release_tag }}"
+            ver="${inp#v}"
+            ver="${ver:-0.5.0}"
+          fi
+          mkdir -p dist-core /tmp/plugin-stage
+          merge_args=()
+          for mf in work/manifests/manifest-*.json; do
+            [[ -f "${mf}" ]] && merge_args+=(--merge-manifest "${mf}")
+          done
+          python -X utf8 -I packaging/build.py core \
+            --version "${ver}" \
+            --release \
+            --edition cn \
+            --base-url "https://mediar.wukonai.cn/downloads/runtime/core/${ver}" \
+            --update-url "https://mediar.wukonai.cn/downloads/runtime/releases.json" \
+            "${merge_args[@]}" \
+            --manifest-out dist-core/components-cn.json \
+            --out dist-core
+
+          MEDIAR_COMPONENTS_MANIFEST="$PWD/dist-core/components-cn.json" \
+            python -X utf8 -I integrations/urjarvis/make_bundle.py \
+              --dist \
+              --edition cn \
+              --mode jarvis \
+              --seed-core "dist-core/mediar-core-${ver}-mac-arm64.tar.gz" \
+              --out /tmp/plugin-stage/mediar-urjarvis
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/plugin-stage/mediar-urjarvis/package.json";
+            const doc = JSON.parse(fs.readFileSync(p, "utf8"));
+            doc.version = process.argv[1];
+            doc.homepage = "https://mediar.wukonai.cn";
+            doc.repository = { type: "git", url: "https://github.com/wukonai/mediar.git" };
+            fs.writeFileSync(p, JSON.stringify(doc, null, 2) + "\n");
+          ' "${ver}"
+          tgz="$(npm pack /tmp/plugin-stage/mediar-urjarvis --pack-destination dist-core | tail -n 1)"
+          mv "dist-core/${tgz}" "dist-core/mediar-urjarvis-plugin-${ver}.tgz"
+          ls -lh dist-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-core-and-plugin
+          path: dist-core/*
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop-macos-arm64:
+    name: Package Mediar Desktop (macOS Apple Silicon arm64)
+    needs:
+      - core-and-plugin
+    if: always() && needs.core-and-plugin.result == 'success' && inputs.skip_macos_arm64 != true
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mediar
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wukonai/urjarvis
+          ref: main
+          path: urjarvis
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mediar-core-and-plugin
+          path: core-stage
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: urjarvis/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply Mediar CN desktop overlay onto urjarvis
+        run: |
+          seed_tgz="$(ls "$PWD"/core-stage/mediar-core-*-mac-arm64.tar.gz | head -n 1)"
+          MEDIAR_COMPONENTS_MANIFEST="$PWD/core-stage/components-cn.json" \
+            python3 -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py \
+              --urjarvis urjarvis --edition cn --seed-core "${seed_tgz}"
+      - name: Cache desktop runtime downloads
+        uses: actions/cache@v4
+        with:
+          path: urjarvis/apps/desktop/.desktop-build/downloads
+          key: mediar-desktop-dl-darwin-arm64-${{ hashFiles('urjarvis/scripts/primary-runtime/lock.json', 'urjarvis/apps/desktop/package.json') }}
+      - name: Install workspace dependencies & render Mediar icons
+        run: |
+          pnpm --dir urjarvis install --no-frozen-lockfile
+          python3 -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py --urjarvis urjarvis --icons-only
+      - name: Stage Apple signing & notarization credentials
+        working-directory: urjarvis
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const tmp = process.env.RUNNER_TEMP;
+            const q = value => JSON.stringify(String(value ?? ""));
+            const sigId = String(process.env.MACOS_SIGNING_IDENTITY ?? "").replace(/^Developer ID Application:\s*/i, "").trim();
+            fs.writeFileSync(path.join(tmp, "apple-cert.p12"), Buffer.from(process.env.MACOS_CERT_P12_BASE64.trim(), "base64"), { mode: 0o600 });
+            fs.writeFileSync(path.join(tmp, "AuthKey.p8"), process.env.APPLE_API_KEY_P8.trim() + "\n", { encoding: "utf8", mode: 0o600 });
+            fs.writeFileSync("apps/desktop/.env.macos", [
+              "DSH_DESKTOP_APP_ID=cn.wukonai.mediar",
+              "DSH_DESKTOP_AUTO_UPDATE_ENV=production",
+              "DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://mediar.wukonai.cn",
+              `DSH_DESKTOP_MACOS_SIGNING_IDENTITY=${q(sigId)}`,
+              `DSH_DESKTOP_MACOS_TEAM_ID=${q(process.env.MACOS_TEAM_ID)}`,
+              `CSC_LINK=${q(path.join(tmp, "apple-cert.p12"))}`,
+              `CSC_KEY_PASSWORD=${q(process.env.MACOS_CERT_PASSWORD)}`,
+              `APPLE_API_KEY=${q(path.join(tmp, "AuthKey.p8"))}`,
+              `APPLE_API_KEY_ID=${q(process.env.APPLE_API_KEY_ID)}`,
+              `APPLE_API_ISSUER=${q(process.env.APPLE_API_ISSUER)}`,
+            ].join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+          '
+      - name: Build, sign, notarize & smoke-test Mediar CN macOS arm64 DMG & auto-update ZIP
+        working-directory: urjarvis
+        env:
+          DSH_DESKTOP_UPDATE_CHANNEL: stable
+          URJARVIS_EDITION: cn
+        run: pnpm run package:desktop:mac:arm64
+      - name: Stage Mediar macOS arm64 artifacts
+        working-directory: urjarvis
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist-desktop-arm64
+          ver="$(node -p "require('./apps/desktop/package.json').version")"
+          art_dir="apps/desktop/.desktop-build/targets/mac-arm64/artifacts"
+          for f in "mediar-${ver}-mac-arm64.dmg" "mediar-${ver}-mac-arm64.zip" "mediar-${ver}-mac-arm64.zip.blockmap"; do
+            cp "${art_dir}/${f}" "../dist-desktop-arm64/${f}"
+          done
+          cp "${art_dir}/stable-mac.yml" "../dist-desktop-arm64/stable-cn-mac-arm64.yml"
+          ls -lh ../dist-desktop-arm64
+      - name: Clean temporary signing credentials
+        if: always()
+        run: rm -f urjarvis/apps/desktop/.env.macos "$RUNNER_TEMP/apple-cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-desktop-macos-arm64
+          path: dist-desktop-arm64/*
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop-macos-x64:
+    name: Package Mediar Desktop (macOS Intel x64)
+    needs:
+      - core-and-plugin
+    if: always() && needs.core-and-plugin.result == 'success'
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mediar
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wukonai/urjarvis
+          ref: main
+          path: urjarvis
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mediar-core-and-plugin
+          path: core-stage
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: urjarvis/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply Mediar CN desktop overlay onto urjarvis
+        run: |
+          seed_tgz="$(ls "$PWD"/core-stage/mediar-core-*-mac-x64.tar.gz | head -n 1)"
+          MEDIAR_COMPONENTS_MANIFEST="$PWD/core-stage/components-cn.json" \
+            python3 -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py \
+              --urjarvis urjarvis --edition cn --seed-core "${seed_tgz}"
+      - name: Cache desktop runtime downloads
+        uses: actions/cache@v4
+        with:
+          path: urjarvis/apps/desktop/.desktop-build/downloads
+          key: mediar-desktop-dl-darwin-x64-${{ hashFiles('urjarvis/scripts/primary-runtime/lock.json', 'urjarvis/apps/desktop/package.json') }}
+      - name: Install workspace dependencies & render Mediar icons
+        run: |
+          pnpm --dir urjarvis install --no-frozen-lockfile
+          python3 -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py --urjarvis urjarvis --icons-only
+      - name: Stage Apple signing & notarization credentials
+        working-directory: urjarvis
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const tmp = process.env.RUNNER_TEMP;
+            const q = value => JSON.stringify(String(value ?? ""));
+            const sigId = String(process.env.MACOS_SIGNING_IDENTITY ?? "").replace(/^Developer ID Application:\s*/i, "").trim();
+            fs.writeFileSync(path.join(tmp, "apple-cert.p12"), Buffer.from(process.env.MACOS_CERT_P12_BASE64.trim(), "base64"), { mode: 0o600 });
+            fs.writeFileSync(path.join(tmp, "AuthKey.p8"), process.env.APPLE_API_KEY_P8.trim() + "\n", { encoding: "utf8", mode: 0o600 });
+            fs.writeFileSync("apps/desktop/.env.macos", [
+              "DSH_DESKTOP_APP_ID=cn.wukonai.mediar",
+              "DSH_DESKTOP_AUTO_UPDATE_ENV=production",
+              "DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://mediar.wukonai.cn",
+              `DSH_DESKTOP_MACOS_SIGNING_IDENTITY=${q(sigId)}`,
+              `DSH_DESKTOP_MACOS_TEAM_ID=${q(process.env.MACOS_TEAM_ID)}`,
+              `CSC_LINK=${q(path.join(tmp, "apple-cert.p12"))}`,
+              `CSC_KEY_PASSWORD=${q(process.env.MACOS_CERT_PASSWORD)}`,
+              `APPLE_API_KEY=${q(path.join(tmp, "AuthKey.p8"))}`,
+              `APPLE_API_KEY_ID=${q(process.env.APPLE_API_KEY_ID)}`,
+              `APPLE_API_ISSUER=${q(process.env.APPLE_API_ISSUER)}`,
+            ].join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+          '
+      - name: Build, sign, notarize & smoke-test Mediar CN macOS x64 DMG & auto-update ZIP
+        working-directory: urjarvis
+        env:
+          DSH_DESKTOP_UPDATE_CHANNEL: stable
+          URJARVIS_EDITION: cn
+        run: pnpm run package:desktop:mac:x64
+      - name: Stage Mediar macOS x64 artifacts
+        working-directory: urjarvis
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist-desktop-x64
+          ver="$(node -p "require('./apps/desktop/package.json').version")"
+          art_dir="apps/desktop/.desktop-build/targets/mac-x64/artifacts"
+          for f in "mediar-${ver}-mac-x64.dmg" "mediar-${ver}-mac-x64.zip" "mediar-${ver}-mac-x64.zip.blockmap"; do
+            cp "${art_dir}/${f}" "../dist-desktop-x64/${f}"
+          done
+          cp "${art_dir}/stable-mac.yml" "../dist-desktop-x64/stable-cn-mac-x64.yml"
+          ls -lh ../dist-desktop-x64
+      - name: Clean temporary signing credentials
+        if: always()
+        run: rm -f urjarvis/apps/desktop/.env.macos "$RUNNER_TEMP/apple-cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-desktop-macos-x64
+          path: dist-desktop-x64/*
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop-windows-x64:
+    name: Package Mediar Desktop (Windows x64)
+    needs:
+      - core-and-plugin
+    if: always() && needs.core-and-plugin.result == 'success' && inputs.skip_windows_x64 != true
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Enable Git longpaths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          path: mediar
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wukonai/urjarvis
+          ref: main
+          path: urjarvis
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mediar-core-and-plugin
+          path: core-stage
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: urjarvis/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: urjarvis/jarvis/winbridge/go.mod
+          cache: false
+      - name: Apply Mediar CN desktop overlay onto urjarvis
+        run: |
+          $seed = (Get-ChildItem -Path 'core-stage/mediar-core-*-linux-x64.tar.gz' | Select-Object -First 1).FullName
+          $env:MEDIAR_COMPONENTS_MANIFEST = (Resolve-Path 'core-stage/components-cn.json').Path
+          python -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py --urjarvis urjarvis --edition cn --seed-core $seed
+          Remove-Item Env:\MEDIAR_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue
+      - name: Cache desktop runtime downloads
+        uses: actions/cache@v4
+        with:
+          path: urjarvis/apps/desktop/.desktop-build/downloads
+          key: mediar-desktop-dl-win32-x64-${{ hashFiles('urjarvis/scripts/primary-runtime/lock.json', 'urjarvis/apps/desktop/package.json') }}
+      - name: Install workspace dependencies & render Mediar icons
+        run: |
+          pnpm --dir urjarvis install --no-frozen-lockfile
+          python -X utf8 -I mediar/packaging/overlay_urjarvis_desktop.py --urjarvis urjarvis --icons-only
+      - name: Write Mediar CN Windows packaging configuration
+        working-directory: urjarvis
+        run: >-
+          node -e "require('node:fs').writeFileSync('apps/desktop/.env.windows', [
+          'DSH_DESKTOP_APP_ID=cn.wukonai.mediar',
+          'DSH_DESKTOP_AUTO_UPDATE_ENV=production',
+          'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://mediar.wukonai.cn',
+          'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3'
+          ].join('\n') + '\n', 'utf8')"
+      - name: Build & smoke-test Mediar CN Windows x64 NSIS installer
+        working-directory: urjarvis
+        env:
+          URJARVIS_EDITION: cn
+        run: pnpm run package:desktop:win:x64:unsigned
+      - name: Stage Mediar Windows x64 installer
+        working-directory: urjarvis
+        run: |
+          New-Item -ItemType Directory -Force -Path '../dist-desktop-win' | Out-Null
+          $ver = node -p "require('./apps/desktop/package.json').version"
+          $exe = "apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/mediar-$ver-win-x64-unsigned.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing Windows installer: $exe" }
+          Copy-Item -LiteralPath $exe -Destination (Join-Path '../dist-desktop-win' (Split-Path $exe -Leaf)) -Force
+          Get-ChildItem -Path '../dist-desktop-win' | Format-Table Name, Length -AutoSize
+      - name: Clean temporary .env.windows
+        if: always()
+        run: Remove-Item -LiteralPath 'urjarvis/apps/desktop/.env.windows' -Force -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mediar-desktop-windows-x64
+          path: dist-desktop-win/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - ffmpeg-macos
+      - ffmpeg-windows
+      - mediarcut-macos
+      - mediarcut-windows
+      - core-and-plugin
+      - desktop-macos-arm64
+      - desktop-macos-x64
+      - desktop-windows-x64
+    if: >-
+      always() &&
+      needs.core-and-plugin.result == 'success' &&
+      needs.desktop-macos-x64.result == 'success' &&
+      (inputs.skip_windows_x64 == true || needs.desktop-windows-x64.result == 'success') &&
+      (inputs.skip_macos_arm64 == true || needs.desktop-macos-arm64.result == 'success') &&
+      (inputs.skip_native_components == true || (
+        needs.ffmpeg-macos.result == 'success' &&
+        needs.ffmpeg-windows.result == 'success' &&
+        needs.mediarcut-macos.result == 'success' &&
+        needs.mediarcut-windows.result == 'success'
+      )) &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mediar*
+          path: release-stage
+          merge-multiple: true
+      - name: Compute SHA256SUMS.txt & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          raw_tag="${{ github.ref_name }}"
+          if [[ "${raw_tag}" == v* ]]; then
+            tag="${raw_tag}"
+          else
+            tag="${{ inputs.release_tag }}"
+            tag="${tag:-v0.5.0}"
+            [[ "${tag}" == v* ]] || tag="v${tag}"
+          fi
+          cd release-stage
+          rm -f SHA256SUMS.txt *.sha256
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          notes="Mediar ${tag} — Open-Source AI Video Creation Studio, MediarCut Native Timeline Editor & Cordis Plugin."
+          prerelease_flag=""
+          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" * --clobber
+          else
+            gh release create "${tag}" * --title "Mediar ${tag}" --notes "${notes}" ${prerelease_flag}
+          fi

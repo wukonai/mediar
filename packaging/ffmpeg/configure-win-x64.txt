@@ -1,0 +1,1 @@
+--prefix=/opt/mediar-ffmpeg --disable-autodetect --enable-zlib --enable-mediafoundation --enable-w32threads --disable-doc --disable-ffplay --disable-debug --disable-indevs --enable-indev=lavfi --disable-outdevs --extra-ldflags=-static --pkg-config-flags=--static

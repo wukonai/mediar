@@ -1,0 +1,17 @@
+#!/bin/sh
+# mediar 命令行（scripts/mediar.py）：mediar auth login / mediar mcp / mediar doctor
+# 用哪个 Python：MEDIAR_PYTHON → 按需装的（MEDIAR_HOME/runtime/python/<current.txt 记的版本>/，组件清单的 python）→ python3
+here=$(cd "$(dirname "$0")" && pwd)
+py=$MEDIAR_PYTHON
+if [ -z "$py" ]; then
+  rt="${MEDIAR_HOME:-$HOME/.mediar}/runtime/python"
+  ver=""
+  [ -f "$rt/current.txt" ] && read -r ver < "$rt/current.txt"
+  case "$ver" in
+    ""|.|..|*/*) ;;
+    *) for c in "$rt/$ver/python/bin/python3" "$rt/$ver/bin/python3"; do
+         if [ -x "$c" ]; then py=$c; break; fi
+       done ;;
+  esac
+fi
+exec "${py:-python3}" -X utf8 -I "$here/../scripts/mediar.py" "$@"

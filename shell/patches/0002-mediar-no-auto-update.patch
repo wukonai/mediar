@@ -1,0 +1,61 @@
+mediar 先不自动更新（负责人 12-03，mediar 决策记录 #125）：MEDIAR_BRAND 的 updateOrigin 留空，打包时不写更新源，装好的程序不检查更新。
+对 urjarvis bb116d3329d6，打在 0001 之后，由 mediar 的 shell/make_desktop.py 打在覆盖树里的 apps/desktop 副本上。
+
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 8b98cb5..385c80e 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -100,7 +100,8 @@ export function createElectronBuilderConfig(
+   if (windowsSigner !== undefined) {
+     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
+   }
+-  const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
++  // A brand without an update origin (mediar) packages no update feed, so the app never checks for updates.
++  const update = unsigned || activeDesktopBrand().updateOrigin === '' ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
+   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
+   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
+   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
+diff --git a/apps/desktop/src/jarvis-brand.ts b/apps/desktop/src/jarvis-brand.ts
+index 3a75dc4..a29c8f6 100644
+--- a/apps/desktop/src/jarvis-brand.ts
++++ b/apps/desktop/src/jarvis-brand.ts
+@@ -44,7 +44,7 @@ export interface DesktopBrand {
+   readonly homeDirName: string
+   /** Profile bundles Desktop composes after the upstream web template's, in order. */
+   readonly bundles: readonly string[]
+-  /** HTTPS origin of the production update feed and installers, without a path. */
++  /** HTTPS origin of the production update feed and installers, without a path; empty when the brand ships without auto-update. */
+   readonly updateOrigin: string
+   /** Path under `updateOrigin` that holds the feeds (`<prefix>/feeds/<target>/`) and binaries. */
+   readonly updatePathPrefix: string
+@@ -99,7 +99,8 @@ export const JARVIS_BRAND: DesktopBrand = Object.freeze({
+  * Application ID, scheme, artifact prefix, home and user-data directories differ from URJARVIS and
+  * DeepSeek Harness, so all three install side by side. The mediar shell and mediar plugins are not
+  * profile bundles: the mediar runtime adds them to the Desktop profile as ordinary plugins.
+- * `company` and the update feed are placeholders until the owner names them (mediar decision record).
++ * `company` is a placeholder until the owner names one (mediar decision record). mediar ships without
++ * auto-update for now: the empty `updateOrigin` keeps the packaged app from carrying an update feed.
+  */
+ export const MEDIAR_BRAND: DesktopBrand = Object.freeze({
+   id: 'mediar',
+@@ -115,7 +116,7 @@ export const MEDIAR_BRAND: DesktopBrand = Object.freeze({
+   artifactPrefix: 'mediar',
+   homeDirName: '.mediar-app',
+   bundles: Object.freeze(['@urjarvis/dsh-jarvis-bundle']),
+-  updateOrigin: 'https://download.mediar.invalid',
++  updateOrigin: '',
+   updatePathPrefix: 'downloads/mediar',
+   commandOwner: 'mediarApp',
+   bootWordmark: 'mediar',
+diff --git a/apps/desktop/tests/jarvis-brand.spec.ts b/apps/desktop/tests/jarvis-brand.spec.ts
+index 9118090..22c2625 100644
+--- a/apps/desktop/tests/jarvis-brand.spec.ts
++++ b/apps/desktop/tests/jarvis-brand.spec.ts
+@@ -83,6 +83,7 @@ describe('mediar brand', () => {
+     expect(renameProduct('关于 DeepSeek Harness', MEDIAR_BRAND.displayNameZh)).toBe('关于 mediar')
+     expect(brandInstallerTexts({ welcome: 'Welcome to DeepSeek Harness' }, MEDIAR_BRAND)).toEqual({ welcome: 'Welcome to mediar' })
+     expect(desktopCopyright(MEDIAR_BRAND, 2026)).toBe('Copyright © 2026 mediar')
++    expect(MEDIAR_BRAND.updateOrigin).toBe('')
+   })
+ })
+ 

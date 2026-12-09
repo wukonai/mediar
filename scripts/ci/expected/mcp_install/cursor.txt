@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "mediar": {
+      "command": "<PYTHON>",
+      "args": [
+        "-X",
+        "utf8",
+        "-I",
+        "<MEDIAR>/scripts/mediar.py",
+        "mcp"
+      ],
+      "env": {
+        "MEDIAR_HOME": "<TMP>/mediar-home"
+      }
+    }
+  }
+}

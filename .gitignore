@@ -1,0 +1,50 @@
+# 素材、工具、导出：不进 git（项目需求第 6 节）
+/inputs/
+/tools/
+
+# work/ 里只提交工程文件、命令记录、截图说明；视频音频不进 git
+/work/**/*.mp4
+/work/**/*.mov
+/work/**/*.mkv
+/work/**/*.webm
+/work/**/*.mxf
+/work/**/*.wav
+/work/**/*.aac
+/work/**/*.m4a
+/work/**/*.exr
+/work/**/frames/
+/work/**/cache/
+/work/**/*.log
+# 截图体积大（窗口截图一张 20 MB），留在本地（决策记录 #11）
+/work/**/*.png
+
+__pycache__/
+# FilmCraft 命令行存盘时留下的空锁文件
+/work/**/.*.lock
+# 试验用的工程副本（可由 work/cp1/probe/*.py 重新生成）
+/work/cp1/probe/**/*.fcproj
+/work/cp1/probe/*.fcproj
+/work/cp1/seg01_a_try.fcproj
+# 云端容器里的现场试验（工程里素材路径指向虚拟机，进 git 没意义）
+/work/live/
+
+# 按本机路径生成的贾维斯接入包（integrations/urjarvis/make_bundle.py）
+/integrations/urjarvis/build/
+/shell/build/
+
+# mediar Studio 本地样片、桌面开发树和缓存输出
+/work/app_outputs/
+/work/studio_demo/
+/work/research_10m_media/videos/
+/work/research_10m_media/ruler_v2/full/*.sheet.jpg
+!/work/research_10m_media/template_audit/*.png
+!/work/research_10m_media/claude_eval_pack/**/*.mp4
+!/work/research_10m_media/claude_eval_pack/**/*.png
+/work/jarvis-desktop-dev/
+/work/mediar-desktop-dev/
+/work/sim_*/
+**/_studio_cache/
+**/.DS_Store
+/studio/core/node_modules/
+/studio/core/render/public/
+/mediarcut/target/
