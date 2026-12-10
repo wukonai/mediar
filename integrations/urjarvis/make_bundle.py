@@ -32,8 +32,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from studio import components as studio_components  # noqa: E402
+from studio import __version__ as STUDIO_VERSION  # noqa: E402
 NAME = "@mediar/urjarvis-mediar"
-VERSION = "0.1.0"
+VERSION = STUDIO_VERSION   # 接入包版本跟随对外发行版本（studio/__init__.py），不单独维护
 URJARVIS_RANGE = ">=0.2.2-rc.5 <0.5.0"   # 贾维斯底座的版本：兼容 npm 公共版 0.2.2-rc.5 和贾维斯桌面版内置的 0.4.1
 
 

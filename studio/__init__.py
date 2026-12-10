@@ -1,6 +1,9 @@
 """mediar Studio 客户端本地执行与渲染桥接包（核心大脑位于服务端 `cloud/brain/`）。"""
 from pathlib import Path
 
+# 对外发行版本号：发版 tag、贾维斯接入包 package.json、授权客户端上报的版本都读这一处。
+__version__ = "0.5.0"
+
 STUDIO_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = STUDIO_ROOT.parent
 CORE_ROOT = STUDIO_ROOT / "core"

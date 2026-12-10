@@ -348,6 +348,25 @@ jobs:
           rustup default stable
           (cd mediarcut && cargo build --release --locked -p filmcraft -p filmcraft-cli)
           mkdir -p dist-mediarcut-win work/manifests
+          ls -lh mediarcut/target/release/filmcraft.exe mediarcut/target/release/filmcraft-cli.exe
+      - name: Sign MediarCut Windows x64 binaries with Certum SimplySign Cloud
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP_URI }}
+          CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
+        run: >-
+          & packaging/sign_windows_certum.ps1
+          -ProductName "MediarCut"
+          mediarcut/target/release/filmcraft.exe
+          mediarcut/target/release/filmcraft-cli.exe
+      - name: Package MediarCut Windows x64 runtime archives
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/tools/craft-fonts
+          CRAFT_FONTS_REQUIRED: '1'
+        run: |
+          set -euo pipefail
           python -X utf8 -I packaging/build.py editor \
             --platform win-x64 \
             --src mediarcut \
@@ -740,14 +759,43 @@ jobs:
         env:
           URJARVIS_EDITION: cn
         run: pnpm run package:desktop:win:x64:unsigned
-      - name: Stage Mediar Windows x64 installer
+      - name: Stage & sign Mediar Windows x64 installer with Certum SimplySign Cloud
         working-directory: urjarvis
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP_URI }}
+          CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
         run: |
           New-Item -ItemType Directory -Force -Path '../dist-desktop-win' | Out-Null
           $ver = node -p "require('./apps/desktop/package.json').version"
-          $exe = "apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/mediar-$ver-win-x64-unsigned.exe"
-          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing Windows installer: $exe" }
-          Copy-Item -LiteralPath $exe -Destination (Join-Path '../dist-desktop-win' (Split-Path $exe -Leaf)) -Force
+          $unsignedExe = "apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/mediar-$ver-win-x64-unsigned.exe"
+          if (-not (Test-Path -LiteralPath $unsignedExe)) { throw "Missing Windows installer: $unsignedExe" }
+          if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_EMAIL) -and -not [string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
+            $outExe = "../dist-desktop-win/mediar-$ver-win-x64.exe"
+            Copy-Item -LiteralPath $unsignedExe -Destination $outExe -Force
+            & ../mediar/packaging/sign_windows_certum.ps1 -ProductName "Mediar" $outExe
+            $item = Get-Item -LiteralPath $outExe
+            $stream = [System.IO.File]::OpenRead($item.FullName)
+            try {
+              $sha512 = [Convert]::ToBase64String([System.Security.Cryptography.SHA512]::Create().ComputeHash($stream))
+            } finally {
+              $stream.Dispose()
+            }
+            $relDate = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+            $yml = @(
+              "version: $ver"
+              "files:"
+              "  - url: mediar-$ver-win-x64.exe"
+              "    sha512: $sha512"
+              "    size: $($item.Length)"
+              "path: mediar-$ver-win-x64.exe"
+              "sha512: $sha512"
+              "releaseDate: '$relDate'"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText((Join-Path (Resolve-Path '../dist-desktop-win') 'stable-cn-win-x64.yml'), "$yml`n")
+          } else {
+            Copy-Item -LiteralPath $unsignedExe -Destination (Join-Path '../dist-desktop-win' (Split-Path $unsignedExe -Leaf)) -Force
+          }
           Get-ChildItem -Path '../dist-desktop-win' | Format-Table Name, Length -AutoSize
       - name: Clean temporary .env.windows
         if: always()

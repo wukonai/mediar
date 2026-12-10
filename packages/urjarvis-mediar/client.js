@@ -2599,7 +2599,7 @@ window.__ModuleLoader__.load({
                     h('span', null, '已激活 mediar 云服务 · ' + (a.plan_name || '有效授权') + days)),
                   h('h2', { className: 'mhp-headline' }, '只差一步：连上「大模型」，马上就能自动出片'),
                   h('p', { className: 'mhp-subline' },
-                    `普通用户不用自己去折腾 API Key 或购买渠道，推荐直接登录「${partnerBrand}」账户一键启用免费试用额度（按次计费、做完一条是一条）；也支持填入 DeepSeek / 通义 / Kimi 等自有密钥。`)),
+                    `支持直接登录「${partnerBrand}」账户按需调用云端大模型（按次计费、做完一条是一条）；也支持填入 DeepSeek / 通义 / Kimi 等自带 API Key（不限次数、零平台抽成）。`)),
                 h('div', { className: 'mhp-actions' },
                   h('div', { className: 'mhp-btn-row' },
                     h('button', {
@@ -2607,20 +2607,20 @@ window.__ModuleLoader__.load({
                       className: 'mhp-btn-primary',
                       'data-mediar-hero-cta': 'partner-llm',
                       onClick: openModels,
-                    }, `一键登录「${partnerBrand}」领试用额度`),
+                    }, `一键登录「${partnerBrand}」连接模型`),
                     h('button', {
                       type: 'button',
                       className: 'mhp-btn-secondary',
                       'data-mediar-hero-cta': 'models',
                       onClick: openModels,
-                    }, '填入自有 API Key')),
+                    }, '填入自带 API Key')),
                   detailUrl
                     ? h('a', { href: detailUrl, target: '_blank', rel: 'noopener noreferrer', className: 'mhp-link-btn', style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
                         promo.manage_label || comm.manage_label || '软件商城与订阅管理 ↗')
                     : null)),
               h('div', { className: 'mhp-foot' },
                 h('div', { style: { flex: '1 1 420px', minWidth: 0 } },
-                  `新手提示：点击上方按钮进入「设置 → 模型」选择「${partnerBrand}」，手机号登录即可领试用 Token；自有 API Key 仅保存于本地电脑，绝不上传。`),
+                  `新手提示：点击上方按钮进入「设置 → 模型」可选择「${partnerBrand}」登录使用，或直接填入自带 API Key（密钥仅保存于本地电脑，绝不上传）。`),
                 h('button', { type: 'button', className: 'mhp-link-btn', onClick: openModels }, '打开模型设置 →'))),
             h(HomeReservedAdSlot, { ad: a && a.home_ad_slot }))
         }

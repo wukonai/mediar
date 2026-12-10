@@ -120,9 +120,15 @@ def main():
         rows = dict(re.findall(r"^- id: (\S+)\n  disabled: (true|false)$", patch, re.M))
         want = {
             "ui-brand-jarvis": "true",
+            "remote-workers": "true",
+            "worktree-workers": "true",
+            "review-loop": "true",
+            "task-intake": "true",
+            "design-mode": "true",
             "urjarvis-account": "true",
             "llm-urjarvis": "true",
             "ui-settings-models": "false",
+            "deepseek-auth": "false",
             "llm-deepseek": "false",
             "web-search-deepseek": "false",
             "web-deepseek-api": "false",
@@ -130,8 +136,9 @@ def main():
             "browser-use": "false",
             "browser-urjarvis": "false",
         }
-        check("补丁：关掉贾维斯的品牌与网关账号，放开模型设置并保留贾维斯 Office/浏览器与原生能力", rows == want, json.dumps(rows))
-        check("补丁：新对话默认用 DeepSeek，本包自己插一行", "provider: deepseek-official" in patch and f"name: '{make_shell.NAME}'" in patch)
+        check("补丁：关掉贾维斯的品牌与网关账号以及独立版不需要的派活/议题组件，放开模型设置并保留 Office/浏览器与原生能力", rows == want, json.dumps(rows))
+        check("补丁：人设设为 mediar 视频创作智能体、新对话默认用 DeepSeek、本包自己插一行",
+              "mediar 视频创作智能体" in patch and "provider: deepseek-official" in patch and f"name: '{make_shell.NAME}'" in patch)
         js = open(os.path.join(out, "client.js"), encoding="utf-8").read()
         m = re.search(r"const MARK_SVG = (\".*?\")\n", js)
         svg = json.loads(m.group(1)) if m else ""

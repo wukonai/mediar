@@ -38,19 +38,39 @@ PROFILE = "mediar"
 
 PATCH = f"""# mediar 独立版的壳（shell/make_shell.py 生成，不要手改）：叠在贾维斯 bundle 后面，按 id 改它的行。
 
-# ── 品牌：贾维斯的品牌插件关掉，由本包的网页端模块（shell/brand/brand.js）占同样的位置 ─────────────
+# ── 品牌与人设：贾维斯的品牌插件关掉，由本包的网页端模块（shell/brand/brand.js）占同样的位置 ───────
 - id: ui-brand-jarvis
+  disabled: true
+
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    personaPrefix: >-
+      你是 mediar 视频创作智能体（AI Video Creation Studio），专注于口播与知识视频创作、参考片拆解、分镜编排、时间线精剪、字幕动效、高点击封面与多平台发布包生成。当前所选模型为 `{{{{model}}}}`。当用户询问你的身份时，请说明你是 mediar 视频创作智能体，不要猜测模型别名背后的上游供应商。
+
+# ── 精简侧边栏：关闭独立视频工作台不需要的编码评审、议题与多电脑派活组件 ─────────────────────────
+- id: remote-workers
+  disabled: true
+- id: worktree-workers
+  disabled: true
+- id: review-loop
+  disabled: true
+- id: task-intake
+  disabled: true
+- id: design-mode
   disabled: true
 
 # ── 账号和模型 ─────────────────────────────────────────────────────────────────────
 # 贾维斯的账号插件登录的是贾维斯网关；mediar 的账号在 Hub 或自有授权中心。关掉贾维斯的账号和模型路由，
-# 放开贾维斯的「模型」设置页与 DeepSeek 原生搜索/模型能力，同时完整保留贾维斯的 Office（GenOffice）与本地浏览器能力，
-# 让未登录 mediar 云服务的用户也能填自己的模型 API 正常使用贾维斯能力与 DeepSeek Harness 原生能力。
+# 放开「模型」设置页与自带 API Key 凭据解析（deepseek-auth），同时完整保留 Office（GenOffice）与本地浏览器能力，
+# 让未登录 mediar 云服务的用户也能填入自带 API Key 正常使用通用智能体能力。
 - id: urjarvis-account
   disabled: true
 - id: llm-urjarvis
   disabled: true
 - id: ui-settings-models
+  disabled: false
+- id: deepseek-auth
   disabled: false
 - id: llm-deepseek
   disabled: false

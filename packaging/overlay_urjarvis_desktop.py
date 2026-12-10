@@ -204,8 +204,8 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
   executableName: 'Mediar',
   windowsExecutableName: 'Mediar',
   applicationName: 'Mediar',
-  displayName: 'Mediar',
-  displayNameZh: 'Mediar',
+  displayName: 'mediar',
+  displayNameZh: 'mediar',
   company: 'WukonAI',
   copyrightHolder: 'WukonAI',
   appId: 'cn.wukonai.mediar',
@@ -213,7 +213,6 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
   artifactPrefix: 'mediar',
   homeDirName: '.mediar-app',
   bundles: Object.freeze([
-    '@deepseek-ai/dsh-experimental-forge-bundle',
     '@urjarvis/dsh-jarvis-bundle',
     '@mediar/urjarvis-mediar-shell',
     '@mediar/urjarvis-mediar',
@@ -221,14 +220,112 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
   updateOrigin: 'https://mediar.wukonai.cn',
   updatePathPrefix: 'downloads/mediar-app',
   commandOwner: 'MediarApp',
-  bootWordmark: 'MEDIAR',
+  bootWordmark: 'mediar',
   nativeWelcome: false,
 })"""
+    # Earlier overlay revisions also listed the forge bundle or uppercase MEDIAR; upgrade such trees in place
+    legacy_variants = [
+        new_cn_block.replace("displayName: 'mediar',\n  displayNameZh: 'mediar',", "displayName: 'Mediar',\n  displayNameZh: 'Mediar',")
+                    .replace("bootWordmark: 'mediar',", "bootWordmark: 'MEDIAR',"),
+    ]
+    legacy_variants.append(
+        legacy_variants[0].replace(
+            "  bundles: Object.freeze([\n",
+            "  bundles: Object.freeze([\n    '@deepseek-ai/dsh-experimental-forge-bundle',\n", 1)
+    )
+    legacy_variants.append(
+        new_cn_block.replace(
+            "  bundles: Object.freeze([\n",
+            "  bundles: Object.freeze([\n    '@deepseek-ai/dsh-experimental-forge-bundle',\n", 1)
+    )
     if new_cn_block not in brand_txt:
-        if old_cn_block not in brand_txt:
+        replaced = False
+        for cand in [*legacy_variants, old_cn_block]:
+            if cand in brand_txt:
+                brand_txt = brand_txt.replace(cand, new_cn_block, 1)
+                replaced = True
+                break
+        if not replaced:
             raise RuntimeError("Could not locate JARVIS_CN_BRAND block in jarvis-brand.ts")
-        brand_txt = brand_txt.replace(old_cn_block, new_cn_block, 1)
         brand_path.write_text(brand_txt, encoding="utf-8", newline="\n")
+
+    # 4b. Desktop Host resolves profile plugin modules from the bundled runtime project manifest
+    #     (`<runtime>/package.json`, `@deepseek-ai/dsh-desktop-runtime`, which lists every packed package
+    #     incl. @urjarvis/* and @mediar/*) instead of the dsh CLI manifest (`@deepseek-ai/dsh`).
+    #     Keep falling back to `@deepseek-ai/dsh` when running in an unpackaged development checkout.
+    host_index = urjarvis / "apps" / "desktop-host" / "src" / "index.ts"
+    host_txt = host_index.read_text("utf-8").replace("\r\n", "\n")
+    fs_imp_target = "import { delimiter, join } from 'node:path'\n"
+    fs_imp_line = "import { existsSync, readFileSync } from 'node:fs'\n"
+    if fs_imp_line not in host_txt:
+        if fs_imp_target not in host_txt:
+            raise RuntimeError("Could not locate node:path import in apps/desktop-host/src/index.ts")
+        host_txt = host_txt.replace(fs_imp_target, fs_imp_target + fs_imp_line, 1)
+    anchor_old = "  const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')\n"
+    anchor_prev = (
+        "  // Mediar: resolve from the runtime project manifest so pre-bundled @mediar/* bundles are loader-visible\n"
+        "  const installAnchor = join(runtimeDir, 'package.json')\n"
+    )
+    anchor_new = (
+        "  // Mediar: resolve from the runtime project manifest when packaged so pre-bundled @mediar/* bundles are loader-visible\n"
+        "  const runtimeManifest = join(runtimeDir, 'package.json')\n"
+        "  const isDesktopRuntime = existsSync(runtimeManifest)\n"
+        "    && (JSON.parse(readFileSync(runtimeManifest, 'utf8')) as { name?: unknown }).name === '@deepseek-ai/dsh-desktop-runtime'\n"
+        "  const installAnchor = isDesktopRuntime\n"
+        "    ? runtimeManifest\n"
+        "    : join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')\n"
+    )
+    if anchor_new not in host_txt:
+        if anchor_prev in host_txt:
+            host_txt = host_txt.replace(anchor_prev, anchor_new, 1)
+        elif anchor_old in host_txt:
+            host_txt = host_txt.replace(anchor_old, anchor_new, 1)
+        else:
+            raise RuntimeError("Could not locate installAnchor in apps/desktop-host/src/index.ts")
+    host_index.write_text(host_txt, encoding="utf-8", newline="\n")
+
+    # 4c. Repair Desktop profiles written by earlier Mediar development builds on every launch
+    shutil.copyfile(ROOT / "packaging" / "desktop" / "mediar-profile-migration.ts",
+                    urjarvis / "apps" / "desktop" / "src" / "mediar-profile-migration.ts")
+    pm_path = urjarvis / "apps" / "desktop" / "src" / "project-manager.ts"
+    pm_txt = pm_path.read_text("utf-8").replace("\r\n", "\n")
+    if "migrateMediarProfile" not in pm_txt:
+        imp_old = "import { offerBrandBundles } from './jarvis-profile-bundles.ts'\n"
+        call_old = "      createPluginProfile(this.paths.profile)\n"
+        if imp_old not in pm_txt or call_old not in pm_txt:
+            raise RuntimeError("Could not locate profile preparation hooks in project-manager.ts")
+        pm_txt = pm_txt.replace(imp_old, imp_old + "import { migrateMediarProfile } from './mediar-profile-migration.ts'\n", 1)
+        pm_txt = pm_txt.replace(call_old, call_old + "      migrateMediarProfile(this.paths.profile)\n", 1)
+        pm_path.write_text(pm_txt, encoding="utf-8", newline="\n")
+
+    # 4d. Retire legacy dev bundle names in RETIRED_BUNDLES & hide built-in Mediar core bundles in Plugin Manager
+    ob_bundles_path = urjarvis / "packages" / "util" / "official-bundles" / "src" / "bundles.ts"
+    ob_bundles_txt = ob_bundles_path.read_text("utf-8").replace("\r\n", "\n")
+    retired_old = "  '@deepseek-ai/dsh-experimental-agent-team-profile',\n])"
+    retired_new = (
+        "  '@deepseek-ai/dsh-experimental-agent-team-profile',\n"
+        "  '@mediar/dsh-mediar-shell',\n"
+        "  '@mediar/dsh-mediar',\n"
+        "])"
+    )
+    if "'@mediar/dsh-mediar'" not in ob_bundles_txt:
+        if retired_old not in ob_bundles_txt:
+            raise RuntimeError("Could not locate RETIRED_BUNDLES closing bracket in bundles.ts")
+        ob_bundles_path.write_text(ob_bundles_txt.replace(retired_old, retired_new, 1), encoding="utf-8", newline="\n")
+
+    ob_pm_path = urjarvis / "packages" / "util" / "official-bundles" / "src" / "plugin-manager.ts"
+    ob_pm_txt = ob_pm_path.read_text("utf-8").replace("\r\n", "\n")
+    hidden_old = "  '@urjarvis/dsh-jarvis-bundle',\n])"
+    hidden_new = (
+        "  '@urjarvis/dsh-jarvis-bundle',\n"
+        "  '@mediar/urjarvis-mediar-shell',\n"
+        "  '@mediar/urjarvis-mediar',\n"
+        "])"
+    )
+    if "'@mediar/urjarvis-mediar'" not in ob_pm_txt:
+        if hidden_old not in ob_pm_txt:
+            raise RuntimeError("Could not locate HIDDEN_BUNDLES closing bracket in plugin-manager.ts")
+        ob_pm_path.write_text(ob_pm_txt.replace(hidden_old, hidden_new, 1), encoding="utf-8", newline="\n")
 
     # 5. Apply video picker patch (0003-mediar-video-picker.patch) if not already applied
     picker_patch = ROOT / "shell" / "patches" / "0003-mediar-video-picker.patch"
