@@ -119,6 +119,14 @@ window.__ModuleLoader__.load({
       return () => { style.remove() }
     }
 
+    /*__MEDIAR_SKIN_JS__*/
+    const studioSkin = typeof createMediarSkin === 'function'
+      ? createMediarSkin(React, h, {
+          css: '' /*__MEDIAR_SKIN_CSS__*/,
+          assets: {} /*__MEDIAR_SKIN_ASSETS__*/,
+        })
+      : null
+
     /*__MEDIAR_QUICK_FILL__*/
     const quickFill = typeof createModelQuickFill === 'function'
       ? createModelQuickFill(React, h, {
@@ -187,6 +195,9 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.transformText(brandText), 'mediar-shell: product name in interface text')
         ctx.effect(() => hideWhale(), 'mediar-shell: no DeepSeek whale in the running status')
+        if (studioSkin && typeof ctx.inject === 'function') {
+          studioSkin.mount(ctx)
+        }
         if (quickFill && typeof ctx.inject === 'function') {
           quickFill.mount(ctx)
         }

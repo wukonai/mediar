@@ -2160,18 +2160,20 @@ window.__ModuleLoader__.load({
         }
         [data-content-phase="hero"] [data-conversation-scroll]:has([data-mediar-hero-promo-host="1"]) > [data-composer-seat] {
           flex: 0 0 auto !important;
-          padding-top: clamp(22px, 4.2vh, 48px) !important;
+          padding-top: clamp(18px, 3.2vh, 36px) !important;
         }
         [data-content-phase="hero"] [data-conversation-scroll]:has([data-mediar-hero-promo-host="1"]) > [data-composer-seat] [class*="composerHero"] {
-          padding-bottom: 12px !important;
+          padding-bottom: 10px !important;
         }
         [data-mediar-hero-promo-host="1"] {
           flex: 1 1 auto;
           display: flex;
           flex-direction: column;
           width: 100%;
+          max-width: 1180px;
+          margin: 0 auto;
           box-sizing: border-box;
-          padding: 8px 28px 24px;
+          padding: 6px 24px 20px;
           min-height: 0;
         }
         .mhp-deck {
@@ -2182,11 +2184,28 @@ window.__ModuleLoader__.load({
           gap: 16px;
           width: 100%;
           box-sizing: border-box;
-          padding: 22px 26px 18px;
+          padding: 20px 22px 16px;
           border-radius: 16px;
           border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.16));
           background: var(--dsw-alias-bg-layer-1, rgba(255, 255, 255, 0.025));
           color: var(--dsw-alias-label-primary);
+        }
+        .mhp-studio-split {
+          display: grid;
+          grid-template-columns: minmax(290px, 0.94fr) minmax(360px, 1.16fr);
+          gap: 22px;
+          align-items: stretch;
+          min-height: 0;
+        }
+        @media (max-width: 960px) {
+          .mhp-studio-split { grid-template-columns: 1fr; }
+        }
+        .mhp-studio-left {
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          gap: 14px;
+          min-width: 0;
         }
         .mhp-top {
           display: flex;
@@ -2203,7 +2222,7 @@ window.__ModuleLoader__.load({
           display: inline-flex;
           align-items: center;
           gap: 8px;
-          font-size: 12px;
+          font-size: 11.5px;
           line-height: 16px;
           font-weight: 500;
           color: var(--dsw-alias-label-secondary);
@@ -2213,15 +2232,15 @@ window.__ModuleLoader__.load({
           width: 6px;
           height: 6px;
           border-radius: 50%;
-          background: #ff6a00;
+          background: var(--mhp-accent, #f97316);
           flex: none;
         }
         .mhp-headline {
           margin: 0;
-          font-size: 19px;
-          line-height: 26px;
+          font-size: 20px;
+          line-height: 27px;
           font-weight: 600;
-          letter-spacing: -0.015em;
+          letter-spacing: -0.02em;
           color: var(--dsw-alias-label-primary);
         }
         .mhp-subline {
@@ -2255,17 +2274,150 @@ window.__ModuleLoader__.load({
           padding: 0 16px;
           border-radius: 8px;
           border: 0;
-          background: #ff6a00;
-          color: #fff;
+          background: var(--mhp-accent, #f97316);
+          color: var(--mhp-accent-fg, #fff);
           font: inherit;
           font-size: 13px;
           font-weight: 600;
           cursor: pointer;
           white-space: nowrap;
           text-decoration: none;
-          transition: opacity 0.14s ease;
+          box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+          transition: background-color 0.14s ease, transform 0.1s ease;
         }
-        .mhp-btn-primary:hover { opacity: 0.92; }
+        .mhp-btn-primary:hover { background: var(--mhp-accent-hover, #ea580c); }
+        .mhp-spec-list {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding-top: 10px;
+          border-top: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.12));
+        }
+        .mhp-spec-row {
+          display: flex;
+          align-items: flex-start;
+          gap: 10px;
+          font-size: 12.5px;
+          line-height: 18px;
+          color: var(--dsw-alias-label-secondary);
+        }
+        .mhp-spec-icon {
+          width: 24px;
+          height: 24px;
+          border-radius: 6px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.18));
+          background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.06));
+          color: var(--mhp-accent-text, #fb923c);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex: none;
+          margin-top: 1px;
+        }
+        .mhp-spec-title {
+          color: var(--dsw-alias-label-primary);
+          font-weight: 500;
+          margin-right: 6px;
+        }
+        .mhp-monitor {
+          display: flex;
+          flex-direction: column;
+          border-radius: 12px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.18));
+          background: #0d0c0b;
+          overflow: hidden;
+          min-width: 0;
+        }
+        .mhp-monitor-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 8px 12px;
+          border-bottom: 1px solid rgba(255, 245, 232, 0.08);
+          background: #141210;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11px;
+          font-variant-numeric: tabular-nums;
+          color: #a89f94;
+        }
+        .mhp-rec { display: inline-flex; align-items: center; gap: 6px; color: #f3efe8; font-weight: 500; }
+        .mhp-rec-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--mhp-accent, #f97316); }
+        .mhp-stage {
+          position: relative;
+          aspect-ratio: 16 / 9.2;
+          min-height: 196px;
+          background: #090807;
+          overflow: hidden;
+        }
+        .mhp-stage-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .mhp-reticles { position: absolute; inset: 10px; width: calc(100% - 20px); height: calc(100% - 20px); pointer-events: none; opacity: 0.78; }
+        .mhp-stage-scrim {
+          position: absolute;
+          left: 0; right: 0; bottom: 0;
+          padding: 26px 14px 10px;
+          background: linear-gradient(to top, rgba(9, 8, 7, 0.92) 0%, rgba(9, 8, 7, 0.56) 62%, transparent 100%);
+          color: #f3efe8;
+          display: flex;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .mhp-stage-caption-title { font-size: 13px; line-height: 18px; font-weight: 600; color: #f3efe8; }
+        .mhp-stage-caption-sub { font-size: 11.5px; line-height: 16px; color: #c6bdb2; margin-top: 2px; }
+        .mhp-stage-badge {
+          flex: none;
+          padding: 2px 8px;
+          border-radius: 5px;
+          border: 1px solid var(--mhp-accent-border, rgba(249, 115, 22, 0.42));
+          background: var(--mhp-accent-soft, rgba(249, 115, 22, 0.14));
+          color: var(--mhp-accent-text, #fdba74);
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 10.5px;
+          font-variant-numeric: tabular-nums;
+        }
+        .mhp-monitor-tabs {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 4px;
+          padding: 6px;
+          background: #13110f;
+          border-top: 1px solid rgba(255, 245, 232, 0.08);
+        }
+        .mhp-tab-btn {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          height: 30px;
+          padding: 0 8px;
+          border-radius: 6px;
+          border: 1px solid transparent;
+          background: transparent;
+          color: #9e9589;
+          font: inherit;
+          font-size: 12px;
+          font-weight: 500;
+          cursor: pointer;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+        }
+        .mhp-tab-btn:hover { color: #f3efe8; background: rgba(255, 248, 238, 0.05); }
+        .mhp-tab-btn[aria-selected="true"] {
+          background: #201c18;
+          border-color: var(--mhp-accent-border, rgba(249, 115, 22, 0.45));
+          color: #f3efe8;
+        }
+        .mhp-tab-num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; color: var(--mhp-accent, #f97316); }
+        .mhp-timeline-strip {
+          display: block;
+          width: 100%;
+          height: 22px;
+          background: #0d0c0b;
+          border-top: 1px solid rgba(255, 245, 232, 0.06);
+        }
         .mhp-btn-secondary {
           display: inline-flex;
           align-items: center;
@@ -2366,7 +2518,7 @@ window.__ModuleLoader__.load({
           text-underline-offset: 3px;
           white-space: nowrap;
         }
-        .mhp-link-btn:hover { color: #ff6a00; }
+        .mhp-link-btn:hover { color: var(--mhp-accent-text, #f97316); }
         .mhp-bar {
           display: flex;
           align-items: center;
@@ -2427,8 +2579,8 @@ window.__ModuleLoader__.load({
           transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
         }
         .mhp-chip:hover {
-          border-color: #ff6a00;
-          color: #ff6a00;
+          border-color: var(--mhp-accent, #f97316);
+          color: var(--mhp-accent-text, #fb923c);
         }
         .mhp-ad-card {
           display: flex;
@@ -2552,12 +2704,136 @@ window.__ModuleLoader__.load({
         url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', className: 'mhp-btn-secondary' }, ad.cta_label || '查看详情 ↗') : null)
     }
 
+    const SHOWREEL_REELS = [
+      {
+        id: 'director',
+        num: '01',
+        tab: '逐词动态导演',
+        timecode: 'TC 00:00:12:08',
+        badge: '96 大 V 基因 · 25 打法',
+        title: '96 套风格预设与参考真片反推拆解',
+        sub: '自动渲染滚动数字卡、议程宫格、证据视窗，多音色配音并标准化至 -12 LUFS',
+      },
+      {
+        id: 'cover',
+        num: '02',
+        tab: '多比例封面与合规',
+        timecode: 'TC 00:00:24:16',
+        badge: '16:9 · 4:3 · 3:4',
+        title: '三比例高点击封面与六平台违禁词审校',
+        sub: '附 160px 缩略图可读性体检与去 AI 味改写，一键直出多平台发布包',
+      },
+      {
+        id: 'timeline',
+        num: '03',
+        tab: 'MediarCut 精剪',
+        timecode: 'TC 00:00:36:04',
+        badge: 'MIT 开源免登录',
+        title: '自然语言直接改时间线，每一步可成组撤销',
+        sub: '成片同步交付标准工程：对话改字切镜或呼出 MediarCut 桌面端，安全区自动质检',
+      },
+    ]
+
+    const SKIN_MONITOR_META = {
+      obsidian: { assetKey: 'director', hud: 'MEDIAR PGM', accent: '#f97316', badge: 'Studio 暗室版' },
+      'cinema-teal': { assetKey: 'teal', hud: 'ARRI SCOPE', accent: '#14b8a6', badge: 'DI 胶片冷调' },
+      'editorial-ivory': { assetKey: 'ivory', hud: 'SLATE 01', accent: '#dc2626', badge: '杂志片场日光' },
+      'director-gold': { assetKey: 'gold', hud: 'SCOPE 2.39:1', accent: '#d4a24c', badge: '黑金导演席' },
+    }
+
+    function MonitorReticleSvg({ accent }) {
+      const strokeAccent = accent || '#f97316'
+      return h('svg', {
+        className: 'mhp-reticles',
+        viewBox: '0 0 640 360',
+        preserveAspectRatio: 'none',
+        'aria-hidden': 'true',
+      },
+      h('path', { d: 'M18 10H10V18 M622 10H630V18 M18 350H10V342 M622 350H630V342', fill: 'none', stroke: 'rgba(243,239,232,0.55)', strokeWidth: 1.4 }),
+      h('path', { d: 'M312 180H328 M320 172V188', fill: 'none', stroke: strokeAccent, strokeOpacity: 0.6, strokeWidth: 1.1 }),
+      h('rect', { x: 26, y: 22, width: 588, height: 316, fill: 'none', stroke: 'rgba(243,239,232,0.12)', strokeDasharray: '4 4', strokeWidth: 0.8 }))
+    }
+
+    function MonitorFallbackArt({ reelId, accent }) {
+      const c = accent || '#f97316'
+      return h('svg', {
+        className: 'mhp-stage-img',
+        viewBox: '0 0 640 360',
+        preserveAspectRatio: 'xMidYMid slice',
+        'aria-hidden': 'true',
+      },
+      h('rect', { width: 640, height: 360, fill: '#0d0c0b' }),
+      h('g', { stroke: 'rgba(243,239,232,0.08)', strokeWidth: 1 },
+        h('line', { x1: 0, y1: 120, x2: 640, y2: 120 }),
+        h('line', { x1: 0, y1: 240, x2: 640, y2: 240 }),
+        h('line', { x1: 213, y1: 0, x2: 213, y2: 360 }),
+        h('line', { x1: 426, y1: 0, x2: 426, y2: 360 })),
+      reelId === 'cover'
+        ? h('g', null,
+            h('rect', { x: 84, y: 68, width: 230, height: 130, rx: 8, fill: '#171513', stroke: c, strokeOpacity: 0.65, strokeWidth: 1.5 }),
+            h('rect', { x: 342, y: 68, width: 170, height: 196, rx: 8, fill: '#191614', stroke: 'rgba(243,239,232,0.22)', strokeWidth: 1.2 }),
+            h('rect', { x: 112, y: 214, width: 168, height: 90, rx: 8, fill: '#171513', stroke: 'rgba(243,239,232,0.2)', strokeWidth: 1.2 }))
+        : reelId === 'timeline'
+          ? h('g', null,
+              h('rect', { x: 48, y: 74, width: 220, height: 42, rx: 6, fill: c, fillOpacity: 0.22, stroke: c, strokeWidth: 1.2 }),
+              h('rect', { x: 278, y: 74, width: 314, height: 42, rx: 6, fill: '#1c1916', stroke: 'rgba(243,239,232,0.18)', strokeWidth: 1 }),
+              h('rect', { x: 48, y: 128, width: 360, height: 34, rx: 6, fill: '#221e1a', stroke: c, strokeOpacity: 0.45, strokeWidth: 1 }),
+              h('rect', { x: 418, y: 128, width: 174, height: 34, rx: 6, fill: '#171513', stroke: 'rgba(243,239,232,0.16)', strokeWidth: 1 }),
+              h('line', { x1: 248, y1: 54, x2: 248, y2: 240, stroke: c, strokeWidth: 1.6 }))
+          : h('g', null,
+              h('rect', { x: 64, y: 64, width: 512, height: 188, rx: 10, fill: '#161412', stroke: 'rgba(243,239,232,0.16)', strokeWidth: 1.2 }),
+              h('circle', { cx: 146, cy: 158, r: 42, fill: 'none', stroke: c, strokeWidth: 8, strokeDasharray: '176 264' }),
+              h('rect', { x: 356, y: 112, width: 174, height: 14, rx: 4, fill: c, opacity: 0.88 }),
+              h('rect', { x: 356, y: 140, width: 136, height: 14, rx: 4, fill: 'rgba(243,239,232,0.34)' }),
+              h('rect', { x: 356, y: 168, width: 96, height: 14, rx: 4, fill: 'rgba(243,239,232,0.2)' })))
+    }
+
+    function MonitorTimelineStrip({ activeIdx, accent }) {
+      const c = accent || '#f97316'
+      const playX = activeIdx === 0 ? 182 : activeIdx === 1 ? 378 : 514
+      const bars = []
+      for (let i = 0; i < 64; i += 1) {
+        const amp = 3 + ((i * 7 + activeIdx * 3) % 7)
+        bars.push(h('rect', {
+          key: i,
+          x: 10 + i * 9.7,
+          y: 12 - amp / 2,
+          width: 4,
+          height: amp,
+          rx: 1,
+          fill: Math.abs(10 + i * 9.7 - playX) < 36 ? c : 'rgba(243,239,232,0.22)',
+        }))
+      }
+      return h('svg', {
+        className: 'mhp-timeline-strip',
+        viewBox: '0 0 640 22',
+        preserveAspectRatio: 'none',
+        'aria-hidden': 'true',
+      },
+      bars,
+      h('line', { x1: playX, y1: 0, x2: playX, y2: 22, stroke: c, strokeWidth: 1.5 }),
+      h('polygon', { points: `${playX - 4},0 ${playX + 4},0 ${playX},5`, fill: c }))
+    }
+
     function HeroPromoBanner() {
       React.useEffect(() => { ensureHeroShowcaseStyle() }, [])
       const [a] = usePolledJson(accountPath(), 2500)
       const [licMine, setLicMine] = React.useState(null)
       const [syncMine, setSyncMine] = React.useState(null)
       const [copiedTip, setCopiedTip] = React.useState('')
+      const [reelIdx, setReelIdx] = React.useState(0)
+      const [skinId, setSkinId] = React.useState(() => {
+        if (typeof window !== 'undefined' && window.__MEDIAR_STUDIO_SKIN__) {
+          return window.__MEDIAR_STUDIO_SKIN__.skin || 'obsidian'
+        }
+        return 'obsidian'
+      })
+      React.useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const onSkin = e => { if (e && e.detail) setSkinId(e.detail) }
+        window.addEventListener('mediar:skin-change', onSkin)
+        return () => window.removeEventListener('mediar:skin-change', onSkin)
+      }, [])
       const licJob = useJob('license', licMine)
       const syncJob = useJob('license-sync', syncMine)
       const snap = useForm()
@@ -2574,6 +2850,18 @@ window.__ModuleLoader__.load({
       const cards = Array.isArray(promo.cards) && promo.cards.length ? promo.cards : DEFAULT_PROMO_CARDS
       const starters = Array.isArray(a && a.starter_prompts) && a.starter_prompts.length ? a.starter_prompts : DEFAULT_STARTER_PROMPTS
       const partnerBrand = partnerLlm.brand_name || '官方算力'
+      const skinObj = typeof window !== 'undefined' && window.__MEDIAR_STUDIO_SKIN__
+      const skinAssets = (skinObj && skinObj.assets) || {}
+      const skinMeta = SKIN_MONITOR_META[skinId] || SKIN_MONITOR_META.obsidian
+      const activeReel = SHOWREEL_REELS[reelIdx] || SHOWREEL_REELS[0]
+      const assetKey = activeReel.id === 'director' ? skinMeta.assetKey : activeReel.id
+      const activeImgSrc = skinAssets[assetKey] || skinAssets[activeReel.id] || ''
+      const serverSpecs = cards.slice(0, 3).map((c, idx) => ({
+        icon: c.icon || ['compass', 'film', 'sliders'][idx],
+        title: c.title,
+        meta: c.meta || '',
+        desc: c.desc,
+      }))
 
       const openModels = () => {
         if (api.openSettings) { api.openSettings('models'); return }
@@ -2664,46 +2952,91 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { className: 'mhp-deck', 'data-mediar-hero-promo': 'banner' },
-        // 1. 顶部主视觉定位与核心行动区
-        h('div', { className: 'mhp-top' },
-          h('div', { className: 'mhp-copy' },
-            h('div', { className: 'mhp-eyebrow' },
-              h('span', { className: 'mhp-dot' }),
-              h('span', null, promo.badge || 'mediar 云服务 · 一体化口播与知识视频创作工作台')),
-            h('h2', { className: 'mhp-headline' },
-              promo.headline || '从一句话选题到可逐句精修的时间线成片，全流程自动交付'),
-            h('p', { className: 'mhp-subline' },
-              promo.subline || '内置千万粉创作者视听方法论、96+ 套高定动态分镜模板、多比例高点击封面与六平台合规体检，直连本地 mediarcut 时间线编辑器。新用户注册登录即享免费试用，解锁全部核心 AI 视频制片能力。')),
-          h('div', { className: 'mhp-actions' },
-            h('div', { className: 'mhp-btn-row' },
-              h('button', {
-                type: 'button',
-                className: 'mhp-btn-primary',
-                'data-mediar-hero-cta': 'trial',
-                onClick: async () => {
-                  if (canReq) setLicMine(await request('license', ['inline']))
-                  else openAccount()
-                },
-              }, promo.trial_label || '免费注册试用 / 激活授权'),
-              detailUrl
-                ? h('a', {
-                    href: detailUrl,
-                    target: '_blank',
-                    rel: 'noopener noreferrer',
-                    className: 'mhp-btn-secondary',
-                    'data-mediar-hero-cta': 'detail',
-                  }, promo.detail_label || '了解网站详情与购买 ↗')
-                : null),
-            canReq
-              ? h('button', {
+        h('div', { className: 'mhp-studio-split' },
+          // 1. 左侧精炼产品定位、核心 CTA 与三项引擎规格
+          h('div', { className: 'mhp-studio-left' },
+            h('div', null,
+              h('div', { className: 'mhp-eyebrow' },
+                h('span', { className: 'mhp-dot' }),
+                h('span', null, promo.badge || 'mediar Studio · 电影级 AI 视频创作工作台')),
+              h('h2', { className: 'mhp-headline' },
+                promo.headline || '从一句话选题到可逐句精修的时间线成片，全流程自动交付'),
+              h('p', { className: 'mhp-subline' },
+                promo.subline || '内置千万粉视听方法论、96 套风格预设、128+ 套动态分镜、多比例高点击封面与六平台合规审片，直连 MIT 开源免费 MediarCut 时间线。新用户享 14 天不限模板试用。'),
+              h('div', { className: 'mhp-btn-row', style: { marginTop: 14 } },
+                h('button', {
                   type: 'button',
-                  className: 'mhp-link-btn',
-                  style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
-                  'data-mediar-hero-cta': 'sync',
-                  disabled: !!(syncMine && syncJob && syncJob.state === 'running'),
-                  onClick: async () => { setSyncMine(await request('license-sync')) },
-                }, syncJob && syncJob.state === 'running' ? '正在同步本机授权…' : '已完成网页注册登录？一键免输码同步激活 →')
-              : null)),
+                  className: 'mhp-btn-primary',
+                  'data-mediar-hero-cta': 'trial',
+                  onClick: async () => {
+                    if (canReq) setLicMine(await request('license', ['inline']))
+                    else openAccount()
+                  },
+                }, promo.trial_label || '免费注册领 14 天试用 / 激活授权'),
+                detailUrl
+                  ? h('a', {
+                      href: detailUrl,
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                      className: 'mhp-btn-secondary',
+                      'data-mediar-hero-cta': 'detail',
+                    }, promo.detail_label || '了解详情与购买 ↗')
+                  : null),
+              canReq
+                ? h('div', { style: { marginTop: 8 } },
+                    h('button', {
+                      type: 'button',
+                      className: 'mhp-link-btn',
+                      style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
+                      'data-mediar-hero-cta': 'sync',
+                      disabled: !!(syncMine && syncJob && syncJob.state === 'running'),
+                      onClick: async () => { setSyncMine(await request('license-sync')) },
+                    }, syncJob && syncJob.state === 'running' ? '正在同步本机授权…' : '已完成网页注册登录？一键免输码同步激活 →'))
+                : null),
+
+            h('div', { className: 'mhp-spec-list' },
+              serverSpecs.map((spec, idx) => h('div', { key: idx, className: 'mhp-spec-row' },
+                h('span', { className: 'mhp-spec-icon' }, h(PromoLineIcon, { name: spec.icon })),
+                h('div', { style: { minWidth: 0 } },
+                  h('span', { className: 'mhp-spec-title' }, spec.title),
+                  h('span', null, spec.meta || spec.desc)))))),
+
+          // 2. 右侧广播级参考监视器与 GPT 高清视听展演舞台
+          h('div', { className: 'mhp-monitor', 'data-mediar-studio-monitor': activeReel.id },
+            h('div', { className: 'mhp-monitor-bar' },
+              h('span', { className: 'mhp-rec' },
+                h('span', { className: 'mhp-rec-dot' }),
+                h('span', null, skinMeta.hud + ' · ' + activeReel.timecode)),
+              h('span', null, '4K 60FPS · -12 LUFS')),
+            h('div', { className: 'mhp-stage' },
+              activeImgSrc
+                ? h('img', {
+                    key: assetKey,
+                    src: activeImgSrc,
+                    alt: activeReel.title,
+                    className: 'mhp-stage-img',
+                    draggable: false,
+                  })
+                : h(MonitorFallbackArt, { reelId: activeReel.id, accent: skinMeta.accent }),
+              h(MonitorReticleSvg, { accent: skinMeta.accent }),
+              h('div', { className: 'mhp-stage-scrim' },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { className: 'mhp-stage-caption-title' }, activeReel.title),
+                  h('div', { className: 'mhp-stage-caption-sub' }, activeReel.sub)),
+                h('span', { className: 'mhp-stage-badge' }, activeReel.badge))),
+            h(MonitorTimelineStrip, { activeIdx: reelIdx, accent: skinMeta.accent }),
+            h('div', { className: 'mhp-monitor-tabs', role: 'tablist', 'aria-label': 'Mediar 制片能力演示' },
+              SHOWREEL_REELS.map((reel, idx) => h('button', {
+                key: reel.id,
+                type: 'button',
+                role: 'tab',
+                'aria-selected': idx === reelIdx,
+                className: 'mhp-tab-btn',
+                'data-mediar-reel-tab': reel.id,
+                onClick: () => setReelIdx(idx),
+              },
+              h('span', { className: 'mhp-tab-num' }, reel.num),
+              h('span', null, reel.tab)))))),
 
         // 端内授权弹窗与同步反馈
         portalUrl
@@ -2723,24 +3056,13 @@ window.__ModuleLoader__.load({
                 color: C.warn,
               },
             },
-            syncJob.error || '尚未检测到当前电脑已绑定的试用授权，请先点击「免费注册试用 / 激活授权」完成注册或输入授权码。')
+            syncJob.error || '尚未检测到当前电脑已绑定的试用授权，请先点击「免费注册领 14 天试用 / 激活授权」完成注册或输入授权码。')
           : null,
 
-        // 2. 中部四栏全链路能力详解卡片（铺满整屏宽度）
-        h('div', { className: 'mhp-grid' },
-          cards.slice(0, 4).map((c, idx) => h('div', { key: idx, className: 'mhp-card' },
-            h('div', null,
-              h('div', { className: 'mhp-card-head' },
-                h('span', { className: 'mhp-step' }, c.step || ('0' + (idx + 1))),
-                h(PromoLineIcon, { name: c.icon })),
-              h('div', { className: 'mhp-card-title' }, c.title),
-              h('p', { className: 'mhp-card-desc' }, c.desc)),
-            h('div', { className: 'mhp-card-meta' }, c.meta || '')))),
-
-        // 3. 底部双模式清晰边界与本地密钥隐私说明栏（免费自有 API vs 付费/试用 mediar 云服务）
+        // 3. 底部双模式清晰边界与本地密钥隐私说明栏
         h('div', { className: 'mhp-foot' },
           h('div', { style: { flex: '1 1 460px', minWidth: 0 } },
-            promo.free_note || '未登录也能免费用：在「设置 → 模型」填入自有 API Key 与接口地址，即可畅享贾维斯办公（Word / Excel / PPT）、本地浏览器与通用编码智能体。所有自配 API Key 与接口地址仅保存在您自己的本地电脑，绝不上传互联网，mediar 不会保存、转发或浏览。'),
+            promo.free_note || '免费使用本地剪辑与开源时间线；对话大模型全面支持自带 API Key（密钥仅保存于本机，零平台抽成）或按需登录贾维斯算力。'),
           h('button', {
             type: 'button',
             className: 'mhp-link-btn',

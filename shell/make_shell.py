@@ -19,6 +19,7 @@ mediar 接入包按形态 1 生成（--mode standalone：收费工具认独立�
   装好以后：<贾维斯命令行> --profile mediar   （网页版；桌面版的品牌补丁是 S-5）
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -150,15 +151,41 @@ def login_command(hub, python=None):
             "auth", "login", "--hub", hub, "--mode", "standalone", "--client-name", "mediar 独立版"]
 
 
+def _skin_assets_data_uris():
+    assets_dir = os.path.join(HERE, "skin", "assets")
+    out = {}
+    for key, fname in (
+        ("director", "showreel-director.webp"),
+        ("teal", "showreel-teal.webp"),
+        ("ivory", "showreel-ivory.webp"),
+        ("gold", "showreel-gold.webp"),
+        ("cover", "showreel-cover.webp"),
+        ("timeline", "showreel-timeline.webp"),
+    ):
+        p = os.path.join(assets_dir, fname)
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                out[key] = "data:image/webp;base64," + base64.b64encode(f.read()).decode("ascii")
+    return out
+
+
 def brand_client_js(hub_routed=False):
-    """壳的网页端模块（brand/brand.js + brand/quick_fill.js）：填上标志 SVG、模型 API 快捷填入面板与用户协议文本；
-    hub_routed 时第一次打开的说明写「直接说话、登录 mediar 账号」。"""
+    """壳的网页端模块（brand/brand.js + brand/quick_fill.js + skin/skin.js）：填上标志 SVG、电影暗室皮肤与视觉图、
+    模型 API 快捷填入面板与用户协议文本；hub_routed 时第一次打开的说明写「直接说话、登录 mediar 账号」。"""
     js = open(os.path.join(HERE, "brand", "brand.js"), encoding="utf-8").read()
     qf = open(os.path.join(HERE, "brand", "quick_fill.js"), encoding="utf-8").read()
+    skin_js_path = os.path.join(HERE, "skin", "skin.js")
+    skin_css_path = os.path.join(HERE, "skin", "skin.css")
+    skin_js = open(skin_js_path, encoding="utf-8").read() if os.path.isfile(skin_js_path) else ""
+    skin_css = open(skin_css_path, encoding="utf-8").read() if os.path.isfile(skin_css_path) else ""
+    skin_assets = _skin_assets_data_uris()
     svg = open(os.path.join(ROOT, "editor", "brand", "mediar-mark.svg"), encoding="utf-8").read()
     svg = re.sub(r"\s+", " ", re.sub(r"<!--.*?-->", "", svg, flags=re.S)).replace("> <", "><").strip()
     ua_path = os.path.join(ROOT, "packaging", "licenses", "USER_AGREEMENT_ZH.txt")
     ua = open(ua_path, encoding="utf-8").read().strip() if os.path.isfile(ua_path) else ""
+    js = js.replace("/*__MEDIAR_SKIN_JS__*/", skin_js, 1)
+    js = js.replace("'' /*__MEDIAR_SKIN_CSS__*/", json.dumps(skin_css, ensure_ascii=False), 1)
+    js = js.replace("{} /*__MEDIAR_SKIN_ASSETS__*/", json.dumps(skin_assets, ensure_ascii=False), 1)
     js = js.replace("/*__MEDIAR_QUICK_FILL__*/", qf, 1)
     js = js.replace("'' /*__MEDIAR_USER_AGREEMENT__*/", json.dumps(ua, ensure_ascii=False), 1)
     js = js.replace("'' /*__MEDIAR_MARK_SVG__*/", json.dumps(svg, ensure_ascii=False), 1)
