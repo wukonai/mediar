@@ -273,7 +273,7 @@ def build(out, python=None, launch="auto", project=None, save_to=None, headless=
                           timeout_ms=timeout_ms, bridge=bridge, env=env, ui=ui, studio_only=studio_only, mode=mode, edition=edition,
                           seed_core=seed_core)
     python = python or sys.executable
-    args = ["-X", "utf8", "-I", fwd(os.path.join(ROOT, "scripts", "mediar_mcp.py"))]
+    args = ["-B", "-X", "utf8", "-I", fwd(os.path.join(ROOT, "scripts", "mediar_mcp.py"))]
     if studio_only:   # 只要从 0 出片的 Studio 工具，不连编辑器
         args += ["--studio-only"]
     elif bridge:   # 连已经开着的桌面版（filmcraft --control 端口）：令牌从贾维斯的环境变量传过去，不写进文件
@@ -353,7 +353,7 @@ def build(out, python=None, launch="auto", project=None, save_to=None, headless=
         *(["    - id: mediar-ui", f"      name: '{NAME}'"] if ui else []),
         # 独立版的引导与本机授权/配置通道（开发文档 S-6）：网页端按按钮时，Host 一半起这个命令（mediar setup），进度写进记录目录
         *(["      config:", "        setup:", "          command:",
-           *[f"            - {q(x)}" for x in [fwd(python), "-X", "utf8", "-I", fwd(os.path.join(ROOT, "scripts", "mediar.py")), "setup"]],
+           *[f"            - {q(x)}" for x in [fwd(python), "-B", "-X", "utf8", "-I", fwd(os.path.join(ROOT, "scripts", "mediar.py")), "setup"]],
            f"          dir: {q(fwd(log_dir))}",
            *(["          env:", f"            MEDIAR_HUB: {q(hub.rstrip('/'))}"] if hub else [])]
           if ui and use_launcher else []),
@@ -428,14 +428,14 @@ def build_dist(out, hub=None, launch="auto", project=None, save_to=None, headles
     args = ["mcp", "--mode", mode, "--enforce-auth"] + (["--studio-only"] if studio_only else ["--launch", "auto"])
     if hub:
         env_js = (f"(r => Object.assign({{ MEDIAR_HOME: r.home, MEDIAR_HUB: {json.dumps(hub.rstrip('/'))} }},"
-                  f" r.python ? {{ MEDIAR_PYTHON: r.python }} : {{}}, r.node ? {{ MEDIAR_NODE_BIN: r.node }} : {{}}))({rt})")
+                  f" r.python ? {{ MEDIAR_PYTHON: r.python, PYTHONDONTWRITEBYTECODE: '1' }} : {{}}, r.node ? {{ MEDIAR_NODE_BIN: r.node }} : {{}}))({rt})")
     else:
         env_js = (f"(r => Object.assign({{ MEDIAR_HOME: r.home, MEDIAR_EDITION: {json.dumps(edition)} }},"
-                  f" r.python ? {{ MEDIAR_PYTHON: r.python }} : {{}}, r.node ? {{ MEDIAR_NODE_BIN: r.node }} : {{}}))({rt})")
+                  f" r.python ? {{ MEDIAR_PYTHON: r.python, PYTHONDONTWRITEBYTECODE: '1' }} : {{}}, r.node ? {{ MEDIAR_NODE_BIN: r.node }} : {{}}))({rt})")
     ui_rt = f"(r => ({{ ok: !!r.bin, via: r.via || '', version: r.version || '', home: r.home, plat: r.plat }}))({rt})"
     # 首次启动引导起的 mediar setup：有运行时自带的 Python 就直接用它跑 core 里的 mediar.py（Windows 上 Node 不能不经 shell 起 .cmd），
-    # 不然用 mediar 命令
-    setup_cmd = (f"(r => r.python && r.root ? [r.python, '-X', 'utf8', '-I', r.root + '/scripts/mediar.py', 'setup']"
+    # 不然用 mediar 命令（始终带 -B 禁止写 __pycache__ 污染已签名应用目录）
+    setup_cmd = (f"(r => r.python && r.root ? [r.python, '-B', '-X', 'utf8', '-I', r.root + '/scripts/mediar.py', 'setup']"
                  f" : [r.bin || 'mediar', 'setup'])({rt})")
     lines = [
         "# mediar 接入包（可分发版）：integrations/urjarvis/make_bundle.py --dist 生成，不要手改（改了重新生成）。",

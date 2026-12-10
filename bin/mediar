@@ -14,4 +14,4 @@ if [ -z "$py" ]; then
        done ;;
   esac
 fi
-exec "${py:-python3}" -X utf8 -I "$here/../scripts/mediar.py" "$@"
+exec "${py:-python3}" -B -X utf8 -I "$here/../scripts/mediar.py" "$@"

@@ -34,6 +34,9 @@ import tempfile
 import threading
 import time
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from studio.fc_defaults import (ACCENT, AGENDA_DIM, CARD_FILL, CARD_LINE, CUT_FADE_F, GRID_DIM, INK, LEAD_F, LIT_F, MUTED, OUT_F, RISE_F,  # noqa: E402
@@ -4488,7 +4491,7 @@ class Skills:
         py_bin, site_dir, env, py_source = self._research_python()
         cmd = [
             # 扩展：-I 只认扩展的 site 目录；自己的 Python 不加 -I（包可能装在用户目录的 site-packages）
-            py_bin, *(["-I"] if site_dir != "-" else []), "-X", "utf8", str(launcher), site_dir, str(vp),
+            py_bin, "-B", *(["-I"] if site_dir != "-" else []), "-X", "utf8", str(launcher), site_dir, str(vp),
             "--out", str(od),
             "--creator", str(creator or ""),
             "--vertical", str(vertical or ""),

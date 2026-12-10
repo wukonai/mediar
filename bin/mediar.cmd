@@ -5,9 +5,9 @@ setlocal
 set "MEDIAR_PY=%MEDIAR_PYTHON%"
 if not defined MEDIAR_PY call :managed
 if defined MEDIAR_PY (
-  "%MEDIAR_PY%" -X utf8 -I "%~dp0..\scripts\mediar.py" %*
+  "%MEDIAR_PY%" -B -X utf8 -I "%~dp0..\scripts\mediar.py" %*
 ) else (
-  py -3.12 -X utf8 -I "%~dp0..\scripts\mediar.py" %*
+  py -3.12 -B -X utf8 -I "%~dp0..\scripts\mediar.py" %*
 )
 exit /b %ERRORLEVEL%
 
