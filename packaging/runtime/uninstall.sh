@@ -19,5 +19,5 @@ if [ "$purge" = 1 ]; then
 else
   rm -rf "$home/runtime" "$home/extensions" "$home/install.json"
   rm -rf "$home/bin"
-  echo "已删除 mediar 程序（$home/runtime、$home/extensions、$home/bin）；登录和设置还在 $home，彻底删加 --purge"
+  echo "已删除 mediar 程序（${home}/runtime、${home}/extensions、${home}/bin）；登录和设置还在 ${home}，彻底删加 --purge"
 fi

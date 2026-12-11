@@ -63,8 +63,8 @@ def fake_wheel(name, files):
     return raw.getvalue()
 
 
-def fake_research(td: Path):
-    """假的拆参考视频扩展：两个 wheel（过得了 launch.py --check）、两个模型文件，锁文件写跑测试的 Python 的版本、linux-x64。
+def fake_research(td: Path, plat: str = "linux-x64"):
+    """假的拆参考视频扩展：两个 wheel（过得了 launch.py --check）、两个模型文件，锁文件写跑测试的 Python 的版本与指定平台。
     返回 (锁文件, {相对路径: 内容})，相对路径同 research-files 的摆法。"""
     fw = ('import av, huggingface_hub\n__version__ = "9.9.fake"\n'
           'class WhisperModel:\n    def __init__(self, path, **kw):\n        import os\n'
@@ -81,7 +81,7 @@ def fake_research(td: Path):
            "sha256": h(b), "size": len(b), "license": "MIT"} for fn, b in wheels.items()]
     lock = {"schema": "mediar.research-ext/1", "python": f"{sys.version_info[0]}.{sys.version_info[1]}",
             "sources": {"pypi": "https://files.pythonhosted.org", "hf": "https://huggingface.co"},
-            "platforms": {"linux-x64": {"wheels": ws, "size": sum(w["size"] for w in ws)}},
+            "platforms": {plat: {"wheels": ws, "size": sum(w["size"] for w in ws)}},
             "model": {"name": "whisper-small", "repo": "fake/whisper", "revision": "r1", "license": "MIT", "size": sum(map(len, model.values())),
                       "files": [{"path": fn, "url": f"https://huggingface.co/fake/whisper/resolve/r1/{fn}", "sha256": h(b), "size": len(b)}
                                 for fn, b in model.items()]}}
@@ -113,7 +113,7 @@ def serve(files):
 
 
 def run(cmd, env=None, cwd=None):
-    p = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=300)
+    p = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -172,16 +172,26 @@ def main():
               and not any(n.endswith(".sh") for n in wnames) and ps_ok and wboot == "python.exe",
               (o1, o2, names, ow, wnames, ps_ok, wboot))
 
-        # 2
+        # 2（在本机 POSIX 平台装本机平台的包；第 4 项测另一个平台的包在本机被拒）
+        from studio import components as C
+        here = C.platform_key() or "linux-x64"
+        host_plat = here if here in ("linux-x64", "mac-arm64") else "linux-x64"
+        other_plat = "linux-x64" if host_plat == "mac-arm64" else "mac-arm64"
+        if host_plat == "linux-x64":
+            host_tgz = lin
+        else:
+            ch_host, _ = bundle(host_plat, td / "b_host")
+            assert ch_host == 0
+            host_tgz = next((td / "b_host").glob("*.tar.gz"))
         ex = td / "ex"
         ex.mkdir()
-        with tarfile.open(lin) as t:
+        with tarfile.open(host_tgz) as t:
             t.extractall(ex, filter="data")
         bdir = next(ex.iterdir())
         fake_home = td / "user"
         fake_home.mkdir()
         mh = td / "mh"
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home), "LANG": "C.UTF-8"}
+        env = {"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(fake_home), "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8"}
         ci, oi = run(["sh", str(bdir / "install.sh"), "--home", str(mh)], env=env)
         dc, do = run([str(mh / "bin" / "mediar"), "doctor", "--json"], env=env)
         try:
@@ -191,14 +201,15 @@ def main():
         lc, lo = run([str(mh / "bin" / "mediar"), "runtime", "list"], env=env)
         rec = json.loads((mh / "install.json").read_text(encoding="utf-8")) if (mh / "install.json").is_file() else {}
         ci2, oi2 = run(["sh", str(bdir / "install.sh"), "--home", str(mh)], env=env)
-        prof = (fake_home / ".profile").read_text(encoding="utf-8") if (fake_home / ".profile").is_file() else ""
+        rc_file = fake_home / (".zprofile" if sys.platform == "darwin" else ".profile")
+        prof = rc_file.read_text(encoding="utf-8") if rc_file.is_file() else ""
         core_dir_inst = mh / "runtime" / "core"
         check("2. install.sh 装好 python、core，bin/mediar 跑得了 doctor 和 runtime list；PATH 只加一次，重装报已经装过",
               ci == 0 and doc.get("python", {}).get("source") is not None and lc == 0 and "core" in lo and "python" in lo
               and (core_dir_inst / "current.txt").is_file() and (core_dir_inst / "mediar.py").is_file()
               and (mh / "runtime" / "python" / "current.txt").read_text().strip() == "3.12-test"
               and [r["name"] for r in rec.get("components", [])] == ["python", "core"]
-              and ci2 == 0 and oi2.count("已经装过") == 2 and prof.count("# >>> mediar >>>") == 1 and f'{mh}/bin' in prof,
+              and ci2 == 0 and oi2.count("已经装过") == 2 and prof.count("# >>> mediar >>>") == 1 and (str((mh / "bin").resolve()) in prof or f"{mh}/bin" in prof),
               (oi, do[-600:], lo, rec, oi2, prof))
 
         # 3
@@ -213,43 +224,43 @@ def main():
               (r_nopy, o_nopy[-200:], r_nosha, o_nosha, r_mis, o_mis, r_unk, o_unk))
 
         # 4
-        cm, om = bundle("mac-arm64", td / "bm")
+        cm, om = bundle(other_plat, td / "bm")
         exm = td / "exm"
         exm.mkdir()
         with tarfile.open(next((td / "bm").glob("*.tar.gz"))) as t:
             t.extractall(exm, filter="data")
         mh2 = td / "mh2"
         r4, o4 = run([*PY, str(next(exm.iterdir()) / "bootstrap.py"), "--bundle", str(next(exm.iterdir())), "--home", str(mh2)], env=env)
-        check("4. mac-arm64 的包在 Linux 上装：停下说是哪个平台的包，什么都没装",
-              cm == 0 and r4 == 2 and "mac-arm64" in o4 and not (mh2 / "runtime").exists(), (om, r4, o4))
+        check("4. 异机平台的包在本机上装：停下说是哪个平台的包，什么都没装",
+              cm == 0 and r4 == 2 and other_plat in o4 and not (mh2 / "runtime").exists(), (om, r4, o4))
 
         # 5
         (mh / "auth").mkdir(exist_ok=True)
         (mh / "auth" / "session.json").write_text("{}", encoding="utf-8")
         r5, o5 = run(["sh", str(mh / "bin" / "mediar-uninstall.sh")], env=env)
-        prof2 = (fake_home / ".profile").read_text(encoding="utf-8")
+        prof2 = rc_file.read_text(encoding="utf-8") if rc_file.is_file() else ""
         kept = (mh / "auth" / "session.json").is_file() and not (mh / "runtime").exists() and not (mh / "bin").exists() \
             and not (mh / "install.json").exists() and "mediar" not in prof2
         ci3, _ = run(["sh", str(bdir / "install.sh"), "--home", str(mh), "--no-path"], env=env)
         r6, o6 = run(["sh", str(mh / "bin" / "mediar-uninstall.sh"), "--purge"], env=env)
-        check("5. 卸载删程序留登录、去掉 PATH 那段；重装（--no-path 不碰 .profile）后 --purge 整个删掉",
-              r5 == 0 and kept and ci3 == 0 and "mediar" not in (fake_home / ".profile").read_text(encoding="utf-8")
+        check("5. 卸载删程序留登录、去掉 PATH 那段；重装（--no-path 不碰 profile）后 --purge 整个删掉",
+              r5 == 0 and kept and ci3 == 0 and "mediar" not in (rc_file.read_text(encoding="utf-8") if rc_file.is_file() else "")
               and r6 == 0 and not mh.exists(), (o5, prof2, o6))
 
         # 6
-        lock, rfiles = fake_research(td)
+        lock, rfiles = fake_research(td, plat=host_plat)
         base, hits = serve({**{f"/pypi/packages/aa/{k}": v for k, v in rfiles.items() if k.endswith(".whl")},
                             **{f"/hf/fake/whisper/resolve/r1/{k.split('/', 1)[1]}": v for k, v in rfiles.items() if not k.endswith(".whl")}})
         renv = {**os.environ, "MEDIAR_RESEARCH_LOCK": str(lock), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
         rdir = td / "research-files"
         mirrors = ["--pypi-mirror", f"{base}/pypi", "--hf-mirror", f"{base}/hf"]
-        f1, fo1 = run([*BUILD, "research-files", "--platform", "linux-x64", "--out", str(rdir), *mirrors], env=renv)
+        f1, fo1 = run([*BUILD, "research-files", "--platform", host_plat, "--out", str(rdir), *mirrors], env=renv)
         n_hits = len(hits)
-        f2, fo2 = run([*BUILD, "research-files", "--platform", "linux-x64", "--out", str(rdir), *mirrors], env=renv)
+        f2, fo2 = run([*BUILD, "research-files", "--platform", host_plat, "--out", str(rdir), *mirrors], env=renv)
         got_all = all((rdir / k).is_file() and (rdir / k).read_bytes() == v for k, v in rfiles.items())
 
         def rbundle(out_dir, research):
-            return run([*BUILD, "runtime", "--platform", "linux-x64", "--core", str(core_pkg["linux-x64"]), "--python", str(tgz),
+            return run([*BUILD, "runtime", "--platform", host_plat, "--core", str(core_pkg[host_plat]), "--python", str(tgz),
                         "--out", str(out_dir), "--research", str(research), *mans], env=renv)
 
         cr, orr = rbundle(td / "br", rdir)

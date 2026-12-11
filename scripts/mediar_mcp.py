@@ -56,7 +56,9 @@ from studio import support as studio_support  # noqa: E402
 from studio.cover import check_cover as studio_check_cover, render_cover_pack as studio_render_cover_pack  # noqa: E402
 from studio.providers import cost as studio_cost  # noqa: E402
 from studio.director import (  # noqa: E402
+    coerce_spec_input as studio_coerce_spec,
     create_video as studio_create_video,
+    render_preview_frames as studio_render_preview_frames,
     rerender_scene as studio_rerender_scene,
 )
 from studio.nl_compiler import plan_video_from_prompt as studio_plan_video  # noqa: E402
@@ -1290,7 +1292,27 @@ class Skills:
         roles = {}
         for e in self.elements():
             roles[e["role"]] = roles.get(e["role"], 0) + 1
-        return {"duration_s": max((e["end_s"] for e in self.elements()), default=0), "counts": roles, "elements": els}
+        out_ov = {"duration_s": max((e["end_s"] for e in self.elements()), default=0), "counts": roles, "elements": els}
+        try:
+            cl = self.fc.run("captions.list") or {}
+            ctracks = [
+                {
+                    "track": t.get("id", t.get("track")),
+                    "name": t.get("name") or "字幕轨",
+                    "count": len(t.get("captions") or []),
+                    "sample": [
+                        {"text": c.get("text"), "start_s": round(float(c.get("start", 0)) / TICKS, 3), "end_s": round(float(c.get("end", 0)) / TICKS, 3)}
+                        for c in (t.get("captions") or [])[:5]
+                    ],
+                }
+                for t in (cl.get("tracks") or [])
+                if t.get("captions")
+            ]
+            if ctracks:
+                out_ov["caption_tracks"] = ctracks
+        except Exception:
+            pass
+        return out_ov
 
     def find(self, text):
         hits = []
@@ -1809,6 +1831,12 @@ class Skills:
                   "用 source_line 加上（没有出处的重绘数据写「示意」）")
     SOURCE_TRACK = next(t for t, r in ROLES.items() if r == "来源角标")   # A 路版式：来源行在 V6
 
+    def _ensure_video_tracks(self, min_tracks):
+        """在 _mutate 的 go() 里按需补齐视频轨（如 Studio 出片的 2 轨 .fcproj 加舞台卡时自动扩到 V4/V5/V6，随技能整组撤销）。"""
+        cur = len(self.fc.inspect()["video"])
+        if cur < min_tracks:
+            self.fc.run("sequence.addTracks", video=min_tracks - cur)
+
     def _stage_slot(self, element, start_s, end_s, skill):
         """数字卡、划掉卡放在哪：给 element 就整张换掉这个舞台组件（时间不变）；不给就在 start_s–end_s 新加一张，舞台轨上这段时间要空着
         （第五轮子 agent：后半段的卡删掉以后，现有技能补不上卡）。返回 (被换掉的元素或 None, 起帧, 止帧, 轨道下标)"""
@@ -1826,8 +1854,6 @@ class Skills:
         total = max((x["end_f"] for x in els), default=0)
         if S0 < 0 or E0 > total or E0 - S0 < round(1.5 * FPS):
             raise SkillError(f"{start_s}–{end_s} 秒放不下：要在片子里（0–{total / FPS:.3f} 秒），至少 1.5 秒")
-        if len(self.fc.inspect()["video"]) < self.STAGE_TRACK:
-            raise SkillError(f"工程里没有舞台轨（A 路版式的 V{self.STAGE_TRACK}）")
         busy = [x for x in els if x["role"] == "舞台组件" and x["start_f"] < E0 and x["end_f"] > S0]
         if busy:
             b = busy[0]
@@ -1867,6 +1893,7 @@ class Skills:
         ca = self._card_alpha(S0, E0)
 
         def go():
+            self._ensure_video_tracks(tr + 1)
             if e:
                 self.fc.run("timeline.delete", clips=[e["clip"]], ripple=False)
             card = None
@@ -1920,12 +1947,66 @@ class Skills:
                     "new_from_s": round((f_strike + round(0.30 * FPS)) / FPS, 3), "new_clip": r["clip"],
                     "ok": bool(ne) and ne[0]["start_f"] == S0 and ne[0]["end_f"] == E0} | ({"note": self.ADDED_NOTE} if e is None else {})
 
-    def captions_from_words(self, words, ratio="16x9", name="字幕（逐字时间）", duration=None):
+    @staticmethod
+    def _coerce_words_list(words=None, words_path=None):
+        """统一解析逐字时间（支持 [{text,start,end}] 列表、{"words":[...]} 对象、JSON 字符串、或 .words.json 本地路径）。"""
+        raw = words if words not in (None, "") else words_path
+        if isinstance(raw, Path):
+            p = raw.expanduser().resolve()
+            if not p.is_file():
+                raise SkillError(f"找不到逐字时间文件：{p}")
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        elif isinstance(raw, str):
+            s = raw.strip()
+            if s.startswith(("[", "{")):
+                try:
+                    raw = json.loads(s)
+                except ValueError as e:
+                    raise SkillError(f"words 字符串不是合法 JSON：{e}") from None
+            else:
+                p = Path(s).expanduser().resolve()
+                if not p.is_file():
+                    raise SkillError(f"找不到逐字时间文件：{s}")
+                raw = json.loads(p.read_text(encoding="utf-8"))
+        seg_texts = []
+        if isinstance(raw, dict) and isinstance(raw.get("words"), list):
+            seg_texts = [str(s.get("text") or "") for s in (raw.get("segments") or []) if isinstance(s, dict) and s.get("text")]
+            raw = raw["words"]
+        if not isinstance(raw, list) or not raw:
+            raise SkillError("words 是空的（请传 [{text, start, end}] 列表或 .words.json 文件路径）")
+        # 若 words 来自去标点的字符级对齐（如 ElevenLabs），且同文件 segments 带有完整标点原文，自动把标点插回对应字尾供断句使用
+        punct_set = set("，。！？；、：,;!?.")
+        if seg_texts and not any(str(w.get("text") or "") in punct_set for w in raw if isinstance(w, dict)):
+            ref = "".join(seg_texts)
+            enriched = []
+            r_pos = 0
+            for w in raw:
+                if not isinstance(w, dict):
+                    continue
+                tok = str(w.get("text") or "")
+                enriched.append(w)
+                if not tok:
+                    continue
+                hit = ref.find(tok, r_pos)
+                if hit >= 0 and hit - r_pos <= 8:
+                    r_pos = hit + len(tok)
+                    while r_pos < len(ref) and ref[r_pos].isspace():
+                        r_pos += 1
+                    if r_pos < len(ref) and ref[r_pos] in punct_set:
+                        t_end = float(w.get("end", w.get("start", 0.0)))
+                        enriched.append({"text": ref[r_pos], "start": t_end, "end": t_end})
+                        r_pos += 1
+            raw = enriched
+        return raw
+
+    def captions_from_words(self, words=None, ratio="16x9", name="字幕（逐字时间）", duration=None, words_path=None, max_chars=None):
         """逐字时间 → FilmCraft 原生字幕轨（C 轨，人在字幕面板里能直接改字、改时间）。
-        words：[{text, start, end}]（秒），一个字一条，标点也算；来源随意（TTS、语音识别、强制对齐）。
+        words：[{text, start, end}]（秒）或 .words.json 文件路径，一个字一条，标点也算；来源随意（TTS、语音识别、强制对齐）。
         切条规则见 scripts/captions_zh.py；FilmCraft 自带的按转写生成字幕会在中文字之间加空格，不用它"""
+        words = self._coerce_words_list(words, words_path)
+        lim = int(max_chars) if max_chars else MAX_CHARS.get(ratio, 24)
         cues = build_cues([w["text"] for w in words], [w["start"] for w in words], [w["end"] for w in words],
-                          MAX_CHARS.get(ratio, 24), duration)
+                          lim, duration)
         cf = self._cjk_font() if any(is_cjk_char(ch) for w in words for ch in str(w.get("text") or "")) else None
 
         def go():
@@ -2783,6 +2864,7 @@ class Skills:
             return {"id": "graphics.set", "params": {"clip": clip, "layer": layer, "time": T(f), "keyframe": True, "props": pr}}
 
         def go():
+            self._ensure_video_tracks(tr + 1)
             if e:
                 self.fc.run("timeline.delete", clips=[e["clip"]], ripple=False)
             r = self.fc.run("graphics.newShape", shape="rectangle", position=[960, 471], size=[1640, 568], seconds=(E0 - S0) / FPS,
@@ -3006,6 +3088,7 @@ class Skills:
             return {"id": "graphics.set", "params": {"clip": clip, "layer": layer, "props": pr}}
 
         def go():
+            self._ensure_video_tracks(tr + 1)
             if e:
                 self.fc.run("timeline.delete", clips=[e["clip"]], ripple=False)
             steps, clip = [], None
@@ -3157,8 +3240,6 @@ class Skills:
             x = srcs[0]
             raise SkillError(f"这张卡（{e['start_s']}–{e['end_s']} 秒）的时间里来源行轨上已经有 {x['id']}「{self._label(x)}」（{x['start_s']}–{x['end_s']} 秒），"
                              "起止和这张卡不一样：改它的字用 set_text，或者先删掉它再加")
-        if len(self.fc.inspect()["video"]) < self.SOURCE_TRACK:
-            raise SkillError(f"工程里没有来源行轨（A 路版式的 V{self.SOURCE_TRACK}）")
         cuts = [x for x in self.elements() if x["role"] == "插入镜头" and x["start_f"] < E0 and x["end_f"] > S0]
         f_src = max([S0] + [x["end_f"] for x in cuts])   # 插入镜头期间不显示（A 路：参考片 1.0 / 4.0 秒）
         if f_src > E0 - OUT_F - 15:
@@ -3168,6 +3249,7 @@ class Skills:
         shadow = self._card_alpha(S0, E0) < 100   # 下面没有压暗底板（素片）：灰色小字压在实拍上，照 A 路插入镜头上的出处加阴影
 
         def go():
+            self._ensure_video_tracks(self.SOURCE_TRACK)
             r = self.fc.run("graphics.newText", text=text, size=22, position=[140, 860], seconds=(E0 - S0) / FPS, time=T(S0),
                             track=self.SOURCE_TRACK - 1)
             clip, lay = r["clip"], r["layer"]
@@ -3226,8 +3308,6 @@ class Skills:
                                  + (f"，已经有{'、'.join(clash)}" if same and clash else "") + "：改字用 set_text，不要了先删掉它"
                                  + ("" if same else "；要往这段补眉标或新闻条，start_s / end_s 给和它一样的时间"))
             into = b
-        if len(self.fc.inspect()["video"]) < self.CUT_TRACK:
-            raise SkillError(f"工程里没有插入镜头字卡轨（A 路版式的 V{self.CUT_TRACK}）")
         f_news = max(S0, math.floor(news_at_s * FPS + 0.5) - LEAD_F) if news_at_s is not None else S0 + round(0.25 * FPS)
         if news and not S0 <= f_news <= E0 - CUT_FADE_F - 15:
             raise SkillError(f"新闻条 {f_news / FPS:.2f} 秒才出，这段 {E0 / FPS:.2f} 秒就结束了：至少亮 0.5 秒")
@@ -3242,6 +3322,7 @@ class Skills:
         cf = self._cjk_font()
 
         def go():
+            self._ensure_video_tracks(self.CUT_TRACK)
             steps, clip = [], into["clip"] if into else None
             style_regular = {}   # 常规体的层：全角标点也划进中文段
 
@@ -3485,7 +3566,7 @@ class Skills:
                             "warns": [str(x) for x in (qa.get("warns") or [])][:10]}
         else:
             comp = res.get("compliance") if isinstance(res.get("compliance"), dict) else {}
-            text = str(a.get("script_text") or "")
+            text = str(a.get("script_text") or a.get("script") or a.get("text") or "")
             doc["script"] = {"at": now, "ok": bool(res.get("ok")), "head": text[:40], "chars": (res.get("stats") or {}).get("chars"),
                              "fails": [str(x) for x in (res.get("fails") or [])][:20], "warns": [str(x) for x in (res.get("warns") or [])][:20],
                              "findings": [{k: f.get(k) for k in ("level", "code", "platforms", "summary", "fix_hint")}
@@ -4218,11 +4299,10 @@ class Skills:
             raise SkillError("音频轨上没有片段，找不到配音")
         return max(clips, key=lambda c: c.get("duration", 0))
 
-    def import_word_timing(self, words, language="zh"):
-        """把配音的逐字时间存进工程（FilmCraft 的转写文稿，挂在配音素材上；transcript.set）。words：[{text, start, end}]，秒，
+    def import_word_timing(self, words=None, language="zh", words_path=None):
+        """把配音的逐字时间存进工程（FilmCraft 的 transcript，挂在配音素材上）：words 是 [{text, start, end}]（秒）或 .words.json 文件路径，
         时间线上的时刻，一个字一条、标点也可以带。之后 locate_words、split_caption 按它定时间，人在 FilmCraft 的文本面板里也看得到"""
-        if not words:
-            raise SkillError("words 是空的")
+        words = self._coerce_words_list(words, words_path)
         c = self._voice_clip()
         speed = c.get("speed") or 1.0
         to_media = lambda t: int(round((t * TICKS - c["start"]) * speed + (c.get("source_in") or 0)))  # noqa: E731
@@ -4359,18 +4439,23 @@ class Skills:
         return res
 
     def plan_video(self, prompt, platform=None, duration_s=None, script=None, creator_id=None, preview_s=None, media_inputs=None,
-                   title=None, cues=None, cue_mode=None):
+                   title=None, cues=None, cue_mode=None, playbook_id=None, multi_scene=None, engine=None, out_dir=None, spec_path=None):
         return studio_plan_video(
             prompt,
             platform=platform,
             duration_s=duration_s,
             script=script,
             creator_id=creator_id,
+            playbook_id=playbook_id,
             preview_s=preview_s,
             media_inputs=media_inputs,
             title=title,
             cues=cues,
             cue_mode=cue_mode,
+            multi_scene=multi_scene,
+            engine=engine,
+            out_dir=out_dir,
+            spec_path=spec_path,
         )
 
     def check_script(self, script_text, minutes=None, pace="A", platforms=None, check_compliance=True):
@@ -4400,9 +4485,10 @@ class Skills:
             res.setdefault(key, str(path))
         return res
 
-    def create_video(self, spec, out_dir=None, concurrency=3, open_in_editor=False, return_image=True):
-        od = self._out_dir(out_dir, "videos", (spec or {}).get("title", "") if isinstance(spec, dict) else "")
-        res = self._where(studio_create_video(spec, od, concurrency=int(concurrency or 3)), od)
+    def create_video(self, spec=None, out_dir=None, concurrency=3, open_in_editor=False, return_image=True, spec_path=None):
+        spec_obj = studio_coerce_spec(spec, spec_path)
+        od = self._out_dir(out_dir, "videos", spec_obj.get("title", ""))
+        res = self._where(studio_create_video(spec_obj, od, concurrency=int(concurrency or 3)), od)
         if open_in_editor and res.get("fcproj") and self.bridge:
             try:
                 self.open_project(res["fcproj"])
@@ -4411,6 +4497,192 @@ class Skills:
                 res["opened_in_editor"] = False
                 res["open_editor_note"] = str(exc)
         img_attach = res.get("contact_sheet_jpg") or res.get("contact_sheet")
+        if return_image and img_attach:
+            res["_image"] = img_attach
+        return res
+
+    def configure_brand(
+        self,
+        action="get",
+        channel_name=None,
+        slogan=None,
+        identity_line=None,
+        use_identity_line=None,
+        theme=None,
+        accent_hex=None,
+        panel_tone=None,
+        cta_buttons=None,
+    ):
+        from studio import brand as studio_brand
+
+        act = str(action or "get").strip().lower()
+        if act == "reset":
+            return studio_brand.save_brand_profile(reset=True)
+        if act == "get" and all(
+            v is None for v in (channel_name, slogan, identity_line, use_identity_line, theme, accent_hex, panel_tone, cta_buttons)
+        ):
+            cur = studio_brand.load_brand_profile()
+            if cur and cur.get("confirmed"):
+                return {
+                    "ok": True,
+                    "configured": True,
+                    "path": str(studio_brand.profile_path()),
+                    "profile": cur,
+                    "available_themes": studio_brand.list_theme_options(),
+                }
+            return {
+                "ok": True,
+                "configured": False,
+                "path": str(studio_brand.profile_path()),
+                **studio_brand.brand_confirm_payload(cur),
+            }
+        return studio_brand.save_brand_profile(
+            channel_name=channel_name,
+            slogan=slogan,
+            identity_line=identity_line,
+            use_identity_line=use_identity_line,
+            theme=theme,
+            accent_hex=accent_hex,
+            panel_tone=panel_tone,
+            cta_buttons=cta_buttons,
+        )
+
+    def list_engine_s_components(self, family=None, query=None, limit=100):
+        from studio import brain_client, brand as studio_brand
+        try:
+            res = brain_client.list_engine_s_components(family=family, query=query, limit=int(limit or 100))
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc), "components": [], "component_count": 0}
+        comps = list(res.get("components") or [])
+        out = {
+            "ok": bool(res.get("ok", True)),
+            "engine": "engine_s",
+            "version": res.get("version") or "1.4",
+            "themes": studio_brand.list_theme_options(),
+            "custom_accent_supported": True,
+            "component_count": int(res.get("component_count", len(comps))),
+            "total": int(res.get("total", len(comps))),
+            "components": comps,
+        }
+        if "cloud_connected" in res:
+            out["cloud_connected"] = res["cloud_connected"]
+        if res.get("note"):
+            out["note"] = res["note"]
+        if res.get("error"):
+            out["error"] = res["error"]
+        return out
+
+    def render_engine_s(
+        self,
+        case_dir,
+        spec_file="engine_s_spec.json",
+        ratios=None,
+        out_dir=None,
+        name="engine_s",
+        concurrency=3,
+        brand=None,
+        offline_assets=False,
+        run_qa=True,
+        reuse_stages=False,
+        return_image=True,
+    ):
+        from studio.brand import BrandConfirmRequired
+        from studio.engines.engine_s import render_engine_s as run_engine_s
+
+        ratio_list = [str(r).strip() for r in (ratios or ["16x9", "9x16"]) if str(r).strip()]
+        try:
+            res = run_engine_s(
+                case_dir,
+                spec_file=spec_file,
+                ratios=ratio_list,
+                out_dir=out_dir,
+                name=name,
+                concurrency=int(concurrency or 3),
+                offline_assets=bool(offline_assets),
+                run_qa=bool(run_qa),
+                reuse_stages=bool(reuse_stages),
+                brand=brand if isinstance(brand, dict) else None,
+                require_brand_confirm=True,
+            )
+        except BrandConfirmRequired as exc:
+            return {"ok": False, **exc.payload}
+        grids = res.get("review_grids") or {}
+        img_attach = grids.get("16x9") or grids.get("9x16")
+        if return_image and img_attach:
+            res["_image"] = img_attach
+        return res
+
+    def list_engine_a_templates(self, family=None, query=None, limit=100):
+        from studio import brain_client, brand as studio_brand
+        try:
+            res = brain_client.list_engine_a_templates(family=family, query=query, limit=int(limit or 100))
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc), "templates": [], "template_count": 0}
+        tpls = list(res.get("templates") or [])
+        out = {
+            "ok": bool(res.get("ok", True)),
+            "engine": "engine_a",
+            "version": res.get("version") or "v6.16",
+            "themes": studio_brand.list_theme_options(),
+            "custom_accent_supported": True,
+            "template_count": int(res.get("template_count", len(tpls))),
+            "total": int(res.get("total", len(tpls))),
+            "templates": tpls,
+        }
+        if "cloud_connected" in res:
+            out["cloud_connected"] = res["cloud_connected"]
+        if res.get("note"):
+            out["note"] = res["note"]
+        if res.get("error"):
+            out["error"] = res["error"]
+        return out
+
+    def render_engine_a(
+        self,
+        case_dir,
+        spec_file="engine_a_spec.json",
+        ratios=None,
+        out_dir=None,
+        name="final",
+        concurrency=3,
+        brand=None,
+        run_qa=True,
+        return_image=True,
+    ):
+        from studio.brand import BrandConfirmRequired
+        from studio.engines.engine_a import render_engine_a as run_engine_a
+
+        ratio_list = [str(r).strip() for r in (ratios or ["16x9", "9x16"]) if str(r).strip()]
+        try:
+            res = run_engine_a(
+                case_dir,
+                spec_file=spec_file,
+                ratios=ratio_list,
+                out_dir=out_dir,
+                name=name,
+                concurrency=int(concurrency or 3),
+                brand=brand if isinstance(brand, dict) else None,
+                require_brand_confirm=True,
+                run_qa=bool(run_qa),
+            )
+        except BrandConfirmRequired as exc:
+            return {"ok": False, **exc.payload}
+        grids = res.get("review_grids") or {}
+        img_attach = grids.get("16x9") or grids.get("9x16")
+        if return_image and img_attach:
+            res["_image"] = img_attach
+        return res
+
+    def preview_video_frames(self, spec=None, spec_path=None, out_dir=None, timestamps=None, max_frames=9, return_image=True):
+        spec_obj = studio_coerce_spec(spec, spec_path)
+        od = self._out_dir(out_dir, "previews", spec_obj.get("title", "preview"))
+        res = self._where(
+            studio_render_preview_frames(
+                spec_obj, od, timestamps=timestamps, max_frames=int(max_frames or 9)
+            ),
+            od,
+        )
+        img_attach = res.get("preview_sheet_jpg") or res.get("preview_sheet")
         if return_image and img_attach:
             res["_image"] = img_attach
         return res
@@ -4629,7 +4901,7 @@ class Skills:
 
     def synthesize_voice(
         self, out_path, text="", segments=None, provider_config=None,
-        speed=1.0, language="zh", gap_s=0.16,
+        speed=1.0, language="zh", gap_s=0.16, target_duration_s=None,
     ):
         op = self._out_file(out_path, "audio", "voice", ".wav")
         with _provider_errors("配音"):
@@ -4639,6 +4911,7 @@ class Skills:
                 segments=segments,
                 provider_config=provider_config,
                 speed=float(speed if speed is not None else 1.0),
+                target_duration_s=float(target_duration_s) if target_duration_s else None,
                 language=language or "zh",
                 gap_s=float(gap_s if gap_s is not None else 0.16),
             )
@@ -5006,14 +5279,39 @@ class Skills:
         raise SkillError(f"action 只能是 status / connect / wait / account_center / disconnect，不认识 {action}")
 
     def mediar_status(self):
+        mode = self._auth_mode()
+        comm = self._commercial()
+        if comm is not None:
+            mod_c, _ = comm
+            cst = mod_c.status()
+            ent = {
+                "ok": bool(cst.get("entitled") or not getattr(self, "enforce_auth", True)),
+                "enforced": bool(getattr(self, "enforce_auth", True)),
+                "mode": mode,
+                "source": "wukon_commercial_license" if cst.get("entitled") else "unauthorized",
+                "connected": bool(cst.get("connected")),
+                "entitled": bool(cst.get("entitled")),
+                "plan": cst.get("plan"),
+                "plan_name": cst.get("plan_name"),
+                "lease_exp": cst.get("lease_exp"),
+                "subscription_expires_at": cst.get("subscription_expires_at"),
+                **({"next_actions": [{"tool": "mediar_account", "action": "connect"}, {"tool": "mediar_account", "action": "wait"}]} if not cst.get("entitled") else {}),
+            }
+        else:
+            # Refresh lease from Hub if session exists so mediar_status and mediar_account(status) never diverge
+            try:
+                studio_session.status(mode)
+            except Exception:
+                pass
+            ent = studio_resolve_entitlement(
+                mode=getattr(self, "launch_mode", None),
+                enforce=getattr(self, "enforce_auth", None),
+            )
         return {
             "ok": True,
             "workspace": str(studio_workspace.get_workspace(getattr(self, "workspace", None))),
             "runtime": studio_runtime_doctor(),
-            "entitlement": studio_resolve_entitlement(
-                mode=getattr(self, "launch_mode", None),
-                enforce=getattr(self, "enforce_auth", None),
-            ),
+            "entitlement": ent,
             "providers": studio_inspect_providers(),
         }
 
@@ -5058,10 +5356,14 @@ TOOLS = [
      S({"element": STR, "old": STR, "new": STR, "strike_at_s": NUM, "start_s": NUM, "end_s": NUM, "dry_run": {"type": "boolean"}},
        ["old", "new", "strike_at_s"]),
      lambda k, a: k.strike_card(a.get("element"), a["old"], a["new"], a["strike_at_s"], bool(a.get("dry_run")), a.get("start_s"), a.get("end_s"))),
-    ("captions_from_words", "用逐字时间（[{text,start,end}]，秒，一个字一条、标点也算）建一条 FilmCraft 原生字幕轨，按中文口播规范自动切条"
+    ("captions_from_words", "用逐字时间（[{text,start,end}] 或 .words.json 文件路径，秒，一个字一条、标点也算）建一条 FilmCraft 原生字幕轨，按中文口播规范自动切条"
                             "（按标点切、数字英文不拆）。创作者自己录的口播：先语音识别或强制对齐拿到逐字时间，再用这个。",
-     S({"words": {"type": "array", "items": {"type": "object"}}, "ratio": STR, "name": STR}, ["words"]),
-     lambda k, a: k.captions_from_words(a["words"], a.get("ratio", "16x9"), a.get("name", "字幕（逐字时间）"))),
+     S({"words": {}, "words_path": STR, "ratio": STR, "name": STR, "max_chars": INT}),
+     lambda k, a: (
+         (_ for _ in ()).throw(SkillError("缺少参数 words：逐字时间列表或 .words.json 文件路径"))
+         if (a.get("words") in (None, "") and not a.get("words_path"))
+         else k.captions_from_words(a.get("words"), a.get("ratio", "16x9"), a.get("name", "字幕（逐字时间）"), words_path=a.get("words_path"), max_chars=a.get("max_chars"))
+     )),
     ("retime", "改一个元素出现 / 消失的时间。start_s / end_s 给新的起止秒数（只改一头就只给一个）；start_delta_s / end_delta_s 把一头挪多少秒"
                "（「晚 0.2 秒出」就是 start_delta_s=0.2）；shift_s 整体挪（正数往后）。"
                "挪边时入场 / 出场动画跟着边走，跟口播对齐的动画留在原来的时刻；整体挪时里面的动画全跟着走。"
@@ -5167,10 +5469,14 @@ TOOLS = [
                      "没有就按字幕估（source=captions，误差一般 0.2–0.4 秒）。「念到某个词的时候出」这类要求先用它找时刻。",
      S({"text": STR}, ["text"]), lambda k, a: k.locate_words(a["text"])),
     ("import_word_timing", "把配音的逐字时间存进工程（FilmCraft 的转写文稿，挂在配音素材上；人在 FilmCraft 的文本面板里也看得到）。"
-                           "words：[{text, start, end}]，秒，时间线上的时刻，一个字一条。来源：TTS 配音服务给的时间、语音识别对齐的结果。"
+                           "words：[{text, start, end}] 或 .words.json 文件路径，秒，时间线上的时刻，一个字一条。来源：TTS 配音服务给的时间、语音识别对齐的结果。"
                            "导入以后 locate_words、split_caption 都按它定时间，不再按字数估。按字幕均分出来的时间不算逐字时间（结果里 timing_note 会提醒）。",
-     S({"words": {"type": "array", "items": {"type": "object"}}, "language": STR}, ["words"]),
-     lambda k, a: k.import_word_timing(a["words"], a.get("language", "zh"))),
+     S({"words": {}, "words_path": STR, "language": STR}),
+     lambda k, a: (
+         (_ for _ in ()).throw(SkillError("缺少参数 words：逐字时间列表或 .words.json 文件路径"))
+         if (a.get("words") in (None, "") and not a.get("words_path"))
+         else k.import_word_timing(a.get("words"), a.get("language", "zh"), words_path=a.get("words_path"))
+     )),
     ("editor_context", "人现在在看哪：播放头在第几秒、选中了哪些元素、此刻画面上有哪些元素。"
                        "用户说「这条」「这里」「这个」时先调它，不要让用户报元素 id。return_image=true 时附上当前帧。",
      S({"return_image": {"type": "boolean"}}), lambda k, a: k.editor_context(bool(a.get("return_image")))),
@@ -5208,50 +5514,46 @@ TOOLS = [
          a["url"], a.get("out_path"), a.get("selector"), a.get("highlight_text"),
          a.get("dismiss_popups", True) is not False, a.get("return_image", True) is not False,
      )),
-    ("plan_video", "【规划一条片子：逐词导演】读创作者的要求（prompt）、口播稿（script）和手上的素材（media_inputs：口播视频、配音、官网截图 / 网址、录屏、双人机位、对比素材、片段），"
+    ("plan_video", "【规划一条片子】读创作者的要求（prompt）、口播稿（script）和手上的素材（media_inputs：口播视频、配音、官网截图 / 网址、录屏、双人机位、对比素材、片段），"
                    "按素材形态和稿子从 96 套风格预设里选一套（creator_id 给了就用它，可以是 list_creator_presets_96 查到的 preset_id），"
-                   "再逐句排画面：每句口播配什么证据、标题、关键词、数据卡，锚在哪几个字上，出一份 draft_spec（原语 FE_12–FE_21）。"
-                   "\n【画面跟着口播走】上屏的字只来自三处：口播稿 script（原话）、title（上屏标题，不给就不上；prompt 只用来选风格，不会上屏）、你写的 cues。"
-                   "成片时长跟着口播，duration_s 只在没有口播时间时当参考。没给 script（也没有字幕 / 逐词时间 / 能转写的口播）时返回 needs_script=true 和一份空骨架，不编内容。"
-                   "\n【口播的时间】media_inputs 里给 words（逐词时间列表或 JSON 文件路径）或 srt（字幕文件路径）；都不给时找声音文件旁边同名的 .words.json / .srt；"
-                   "还没有就在本机用语音识别转写口播（要装拆参考视频扩展 research，文件不上传，只把文字和时间交给规划）；"
-                   "不想转写写 media_inputs.transcribe=false，这时时间按字数估。转不了时 warnings 里写着原因和怎么装。"
-                   "\n【先看 beat_sheet 再出片】返回 draft_spec（确认后原样交给 create_video）和 beat_sheet：每句口播上了什么画面、锚在哪几个字上（anchor）、"
-                   "哪张证据绑在哪句（confidence=low 的要你核对）、没用上的素材 unused_assets、缺的素材 asset_requests、提醒 warnings。"
-                   "\n【要改就传 cues】cues 是一组 {at: 口播里的原话, type, …}，at（和可选的 until）必须是 script 里的原字，找不到会报错并列出分句；"
-                   "type：title（headline / kicker / sub）、keyword（text）、metric（title / value / unit / note，或 cards 两张）、"
-                   "evidence（asset：证据的序号 / 文件名 / 网址，layout：dock 靠在主讲旁边 | center 居中（主讲缩成圆窗），不写时横图和图表居中、竖图靠边；"
-                   "可加 title、crop: [x, y, w, h]、highlights: [{at, box: [x, y, w, h], label}]，crop 和 box 都是占原图的百分比（0–100），不是像素；box 要落在 crop 里，写错规划时直接报错）、"
-                   "cutaway（clip）、chapter（label）、none（这句不要自动画面）。"
-                   "长网页截图不写 crop 时本机只取正文栏最上面一屏；要给人看的是页面中间的那一块（比如价格表里的一行），你先看图，再写 crop 和 highlights。"
-                   "证据 / 插片同一时刻只放一张：不写 until 时跟到同一句里下一张出场为止（没有下一张就到句末），写了就盖到 until；"
-                   "你给哪张图写了 cue，这张图自动排的那一处就不要了，别的自动证据只有和你写的重叠才让位，所以只给一张图补 crop / highlights 不会动别的画面。"
-                   "cue_mode=merge（默认：标题、关键词、数据卡是同一句里同类的自动画面让位，证据按上面的规则）或 replace（只用你写的）。"
-                   "\n【media_inputs】talking_head（口播视频；人不在画面正中时写成 {path, presenter_x: 脸在画面宽度的哪里（0–1）}）、voiceover（单独的配音）、"
-                   "evidence_images（路径，或 {img, about: 这张图讲的是谁, title, domain, kind, crop}）、"
-                   "evidence_urls（官网网址，出片时在本机截图）、screen_recording、speaker_a_media / speaker_b_media、compare_media_a / compare_media_b、"
-                   "archival_clips / broll_clips、words、srt、transcribe。素材只在本机量（比例、时长），文件不上传。",
-     S({"prompt": STR, "script": STR, "title": STR, "creator_id": STR, "preview_s": NUM, "platform": STR, "duration_s": NUM,
+                   "默认生成引擎 A（engine_a，45 套全模态模板）规格，也可显式传 engine='engine_s' 生成引擎 S（40 个意图组件）规格。"
+                   "（说明：FE_12–FE_21 原语通道目前临时关闭，质量优化后再开放）。"
+                   "\n【先看 beat_sheet 与品牌档案，再出片】返回 draft_spec（配合 case_dir 交给 render_engine_a / render_engine_s，若传了 out_dir 则自动写为 engine_a_spec.json 或 engine_s_spec.json）、"
+                   "planned_template_ids、plan_token、beat_sheet 与 next_step_hint；"
+                   "出片前先调 configure_brand(action='get') 向创作者确认专属品牌配色与 Slogan。",
+     S({"prompt": STR, "script": STR, "title": STR, "creator_id": STR, "playbook_id": STR, "preview_s": NUM, "platform": STR, "duration_s": NUM,
+        "engine": {"type": "string", "enum": ["auto", "engine_a", "engine_s"]},
         "media_inputs": {"type": "object"},
-        "cues": {"type": "array", "items": {"type": "object"}}, "cue_mode": {"type": "string", "enum": ["merge", "replace"]}}, ["prompt"]),
+        "cues": {"type": "array", "items": {"type": "object"}}, "cue_mode": {"type": "string", "enum": ["merge", "replace"]},
+        "multi_scene": {"type": "boolean"}, "out_dir": OUT_DIR, "spec_path": OUT_PATH}, ["prompt"]),
      lambda k, a: k.plan_video(a["prompt"], a.get("platform"), a.get("duration_s"), a.get("script"), a.get("creator_id"), a.get("preview_s"),
-                               a.get("media_inputs"), a.get("title"), a.get("cues"), a.get("cue_mode"))),
+                               a.get("media_inputs"), a.get("title"), a.get("cues"), a.get("cue_mode"),
+                               a.get("playbook_id"), a.get("multi_scene"), a.get("engine"), a.get("out_dir"), a.get("spec_path"))),
     ("check_script", "对口播稿做「去 AI 味 + 开头钩子与节奏体检 + 六平台社区合规扫描」（抖音/视频号/B站/小红书/快手/YouTube）："
                      "拦「词元」等机翻腔、超长句、无证股票代码/荐股词、站外导流暗语、广告法极限词与焦虑恐慌话术，并估算时长。",
-     S({"script_text": STR, "minutes": NUM, "pace": STR,
-        "platforms": {"type": "array", "items": STR}, "check_compliance": {"type": "boolean"}}, ["script_text"]),
-     lambda k, a: k.check_script(a["script_text"], a.get("minutes"), a.get("pace", "A"),
-                                 a.get("platforms"), a.get("check_compliance", True) is not False)),
-    ("create_video", "【出片】把 plan_video 返回的 draft_spec 原样交进来：按口播的逐字时间排好每句的画面（原语 FE_12–FE_21，别的模板不认），"
-                     "本机用 ffmpeg 和无头 Chrome 渲染，混音到目标响度，出 1080p MP4、可编辑的多轨 .fcproj 工程、studio_manifest.json 和审片总览图（自动附带图片返回给你看）。"
-                     "给了 tts 配置时先配音、再按配音的逐字时间重排画面；官网网址在本机截图，证据图按 crop 取景（裁出的图在输出目录的 evidence_focus/，原图不动）。"
-                     "场景只认 FE_12–FE_21，别的 template_id 会报错；还没调过 plan_video 就先规划，不要自己从头写规格。",
-     S({"spec": {"type": "object"}, "out_dir": OUT_DIR, "concurrency": INT, "open_in_editor": {"type": "boolean"}, "return_image": {"type": "boolean"}},
-       ["spec"]),
-     lambda k, a: k.create_video(a["spec"], a.get("out_dir"), int(a.get("concurrency") or 3),
-                                 bool(a.get("open_in_editor")), a.get("return_image", True) is not False)),
-    ("rerender_scene", "【局部重渲】只重渲 create_video 输出目录里的某一段（改字幕、改 props、改时长），重新合成 MP4、更新 .fcproj 并返回新的审片总览图，不用整片重渲。"
-                       "大改（换稿子、换素材、换风格）请重新 plan_video 再 create_video。",
+     S({"script_text": STR, "script": STR, "text": STR, "minutes": NUM, "pace": STR,
+        "platforms": {"type": "array", "items": STR}, "check_compliance": {"type": "boolean"}}),
+     lambda k, a: (
+         (_ for _ in ()).throw(SkillError("check_script 缺少参数 script_text：口播稿全文"))
+         if not (a.get("script_text") not in (None, "") or a.get("script") not in (None, "") or a.get("text") not in (None, ""))
+         else k.check_script(
+             a.get("script_text") if a.get("script_text") not in (None, "") else (a.get("script") if a.get("script") not in (None, "") else a.get("text")),
+             a.get("minutes"), a.get("pace", "A"), a.get("platforms"), a.get("check_compliance", True) is not False,
+         )
+     )),
+    ("preview_video_frames", "【暂未开放 / 质量优化中】FE_12–FE_21 原语关键帧预检通道已临时关闭，质量优化后再开放；请改用 plan_video + configure_brand + render_engine_a / render_engine_s。",
+     S({"spec": {}, "spec_path": STR, "out_dir": OUT_DIR, "timestamps": {"type": "array", "items": NUM}, "max_frames": INT, "return_image": {"type": "boolean"}}),
+     lambda k, a: k.preview_video_frames(a.get("spec"), a.get("spec_path"), a.get("out_dir"), a.get("timestamps"),
+                                         int(a.get("max_frames") or 9), a.get("return_image", True) is not False)),
+    ("create_video", "【暂未开放 / 质量优化中】FE_12–FE_21 原语出片通道（create_video）已临时关闭，质量优化后再开放；请改用 plan_video(engine='engine_a'|'engine_s') + configure_brand + render_engine_a / render_engine_s。",
+     S({"spec": {}, "spec_path": STR, "out_dir": OUT_DIR, "concurrency": INT, "open_in_editor": {"type": "boolean"}, "return_image": {"type": "boolean"}}),
+     lambda k, a: (
+         (_ for _ in ()).throw(SkillError("缺少参数 spec：出片规格（先调 plan_video，把它返回的 draft_spec 或落盘的 spec_path 交进来）"))
+         if (a.get("spec") in (None, "") and not a.get("spec_path"))
+         else k.create_video(a.get("spec"), a.get("out_dir"), int(a.get("concurrency") or 3),
+                             bool(a.get("open_in_editor")), a.get("return_image", True) is not False, a.get("spec_path"))
+     )),
+    ("rerender_scene", "【暂未开放 / 质量优化中】FE_12–FE_21 原语局部重渲（rerender_scene）已临时关闭，质量优化后再开放；引擎 S 请使用 render_engine_s(..., reuse_stages=True)。",
      S({"project_dir": STR, "scene_id": STR, "updates": {"type": "object"}, "return_image": {"type": "boolean"}},
        ["project_dir", "scene_id", "updates"]),
      lambda k, a: k.rerender_scene(a["project_dir"], a["scene_id"], a["updates"], a.get("return_image", True) is not False)),
@@ -5315,6 +5617,40 @@ TOOLS = [
      lambda k, a: k.create_publish_pack(a["titles"], a.get("description", ""), a.get("tags"), a.get("pinned_comment"),
                                         a.get("collection", ""), a.get("chapters"), a.get("platforms"), a.get("aigc"),
                                         a.get("finance"), a.get("covers"), a.get("per_platform"), a.get("out_dir"))),
+    ("configure_brand", "【创作者专属品牌档案：Slogan / 身份句 / UI 配色确认与保存】查看（action=get）、保存（action=set）或重置（action=reset）创作者自己的频道名、片尾 Slogan、"
+                        "可选口播身份句（use_identity_line=false 为纯内容不报身份）以及视频 UI 主色（6 套高定克制主题：obsidian_gold / cobalt_tech / crimson_press / emerald_quant / violet_studio / signal_orange，"
+                        "或传任意自定义品牌色 accent_hex 如 #0EA5E9）。保存到 MEDIAR_HOME/brand_profile.json，一次确认长期复用。使用引擎 S 写稿或出片前必须先检查并经创作者本人确认，严禁替用户硬套固定颜色或他人 Slogan。",
+     S({"action": {"type": "string", "enum": ["get", "set", "reset"]}, "channel_name": STR, "slogan": STR,
+        "identity_line": STR, "use_identity_line": {"type": "boolean"}, "theme": STR, "accent_hex": STR,
+        "panel_tone": {"type": "string", "enum": ["warm", "cool"]},
+        "cta_buttons": {"type": "array", "items": STR}}),
+     lambda k, a: k.configure_brand(
+         a.get("action", "get"), a.get("channel_name"), a.get("slogan"), a.get("identity_line"),
+         a.get("use_identity_line"), a.get("theme"), a.get("accent_hex"), a.get("panel_tone"), a.get("cta_buttons"))),
+    ("list_engine_s_components", "查看引擎 S v1.4 全部 40 个意图组件目录（支持 family/query 过滤，含使用场景与 props）及 6 套内置高定 UI 配色方案（支持自定义 HEX 主色）。免费。",
+     S({"family": STR, "query": STR, "limit": INT}),
+     lambda k, a: k.list_engine_s_components(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
+    ("render_engine_s", "【引擎 S v1.4 舞台渲染器】将案例目录（含 engine_s_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 / 9:16 流动实拍铺底 1080p 成片 + 可编辑多轨 .fcproj + 逐帧排版与全片 QA 报告。"
+                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
+     S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
+        "concurrency": INT, "brand": {"type": "object"}, "offline_assets": {"type": "boolean"},
+        "run_qa": {"type": "boolean"}, "reuse_stages": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["case_dir"]),
+     lambda k, a: k.render_engine_s(
+         a["case_dir"], a.get("spec_file", "engine_s_spec.json"), a.get("ratios"), a.get("out_dir"),
+         a.get("name", "engine_s"), int(a.get("concurrency") or 3), a.get("brand"),
+         bool(a.get("offline_assets")), a.get("run_qa", True) is not False, bool(a.get("reuse_stages")),
+         a.get("return_image", True) is not False)),
+    ("list_engine_a_templates", "查看引擎 A v6.16 全部 45 套全模态视觉模板目录（支持 family/query 过滤，含 CV_01..07 母版 + KT_01..08 + CH_01..07 + DS_01..05 + MC_01..05 + IM_01..03 + OV_01..10）及 6 套内置高定 UI 配色（支持自定义 HEX 主色）。免费。",
+     S({"family": STR, "query": STR, "limit": INT}),
+     lambda k, a: k.list_engine_a_templates(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
+    ("render_engine_a", "【引擎 A v6.16 全模态主渲染器】将案例目录（含 engine_a_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 + 9:16 全模态（强相关实拍+OV_*透明锚点 × 实拍铺底/微动态母版舞台 × 圆角梗图视窗 × 可选数字人）1080p 双母版 + 可编辑多轨 .fcproj + 全栈 G4–G18 QA 报告。"
+                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
+     S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
+        "concurrency": INT, "brand": {"type": "object"}, "run_qa": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["case_dir"]),
+     lambda k, a: k.render_engine_a(
+         a["case_dir"], a.get("spec_file", "engine_a_spec.json"), a.get("ratios"), a.get("out_dir"),
+         a.get("name", "final"), int(a.get("concurrency") or 3), a.get("brand"),
+         a.get("run_qa", True) is not False, a.get("return_image", True) is not False)),
     ("list_providers", "查看当前生效的配音、数字人、生图服务（配音 / 数字人：单次入参 BYOK → MEDIAR_HOME/providers.json / MEDIAR_* → 贾维斯托管 JARVIS_* → 本地/直通兜底；"
                        "生图：单次入参 → providers.json 的 image → 已连接的 mediar 账号（经 mediar 生成、按张扣钱包）；密钥自动脱敏）。",
      S({}), lambda k, a: k.list_providers()),
@@ -5324,12 +5660,12 @@ TOOLS = [
      S({"tts": {"type": "object"}, "avatar": {"type": "object"}, "image": {"type": "object"}, "config_path": STR}),
      lambda k, a: k.configure_providers(a.get("tts"), a.get("avatar"), a.get("config_path"), a.get("image"))),
     ("synthesize_voice", "【可插拔 TTS 语音合成 + 统一逐字时间戳】支持用户 BYOK（openai_compatible/elevenlabs/minimax/custom_http）、贾维斯配置（jarvis）及本地/直通（local_say/passthrough）；"
-                         "支持整段 text 或按场景 segments 分镜合成，输出统一 48kHz WAV 与 .words.json 逐字时间戳（可直接喂给 create_video 或 import_word_timing）。",
+                         "支持整段 text 或按场景 segments 分镜合成、以及 target_duration_s 自动匹配语速与字数精简建议，输出统一 48kHz WAV 与 .words.json 逐字时间戳（可直接喂给 create_video 或 import_word_timing）。",
      S({"out_path": OUT_PATH, "text": STR, "segments": {"type": "array", "items": {"type": "object"}},
-        "provider_config": {"type": "object"}, "speed": NUM, "language": STR, "gap_s": NUM}),
+        "provider_config": {"type": "object"}, "speed": NUM, "target_duration_s": NUM, "language": STR, "gap_s": NUM}),
      lambda k, a: k.synthesize_voice(
          a.get("out_path"), a.get("text", ""), a.get("segments"), a.get("provider_config"),
-         a.get("speed", 1.0), a.get("language", "zh"), a.get("gap_s", 0.16))),
+         a.get("speed", 1.0), a.get("language", "zh"), a.get("gap_s", 0.16), a.get("target_duration_s"))),
     ("generate_illustrations", "【示意图：AI 生成，按张收费，先报价、创作者同意了才生成】给口播里打比方、讲抽象概念的地方画一张示意图（比喻、概念、道具和氛围）。"
                                "示意图不是证据：截图、数据图、表格、文件、新闻、标志、实物照片、真人一律不画（云端核对，越界的整批不生成、不花钱），这些要真材料。"
                                "\n【怎么用】items 直接用 plan_video 的 asset_requests 里 kind=illustration 的那几条（subject 要画的东西、at 念到哪几个字时出、nth、style、size），"

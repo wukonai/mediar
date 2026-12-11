@@ -196,6 +196,17 @@ def test_transcribe(tmp: Path):
         fake = tmp / "fake_site"
         (fake / "faster_whisper").mkdir(parents=True)
         (fake / "faster_whisper" / "__init__.py").write_text(_FAKE_WHISPER, encoding="utf-8")
+        (fake / "PIL").mkdir(parents=True)
+        (fake / "PIL" / "__init__.py").write_text("__version__ = '0.fake'\ndef __getattr__(_): return object()\n", encoding="utf-8")
+        (fake / "numpy.py").write_text(
+            "import array\n__version__ = '0.fake'\nint16 = 'h'\nfloat32 = 'f'\n"
+            "class _Arr(list):\n"
+            "    def astype(self, _): return self\n"
+            "    def __truediv__(self, d): return _Arr(x / d for x in self)\n"
+            "def frombuffer(raw, dtype=None):\n"
+            "    a = array.array('h'); a.frombytes(raw); return _Arr(a)\n",
+            encoding="utf-8",
+        )
         py = tmp / "fake_python"
         py.write_text(f'#!/bin/sh\nPYTHONPATH="{fake}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
         py.chmod(0o755)

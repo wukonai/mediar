@@ -191,7 +191,92 @@ def list_presets_96(
     return _local_brain().catalog(kind="presets_96", family=vertical, platform=platform, query=query, limit=lim, sanitize=True)
 
 
+def list_engine_a_templates(
+    *,
+    family: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 100,
+) -> Dict[str, Any]:
+    """Retrieve the Engine A v6.16 45-template catalog (local dev brain or remote Hub /v1/brain/catalog)."""
+    lim = max(1, min(120, int(limit or 100)))
+    if is_remote_mode():
+        if not _has_session_token():
+            return {
+                "ok": True,
+                "cloud_connected": False,
+                "engine": "engine_a",
+                "version": "v6.16",
+                "count": 0,
+                "total": 45,
+                "template_count": 0,
+                "templates": [],
+                "note": "引擎 A 45 套模板目录托管于 Mediar 云端；请先调 mediar_account(action=\"connect\") 激活云服务授权后检索与使用。",
+            }
+        return _remote_call(
+            "GET",
+            "/v1/brain/catalog",
+            params={"kind": "engine_a", "family": family, "query": query, "limit": lim},
+        )
+    return _local_brain().catalog(kind="engine_a", family=family, query=query, limit=lim, sanitize=True)
+
+
+def list_engine_s_components(
+    *,
+    family: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 100,
+) -> Dict[str, Any]:
+    """Retrieve the Engine S v1.4 40-component catalog (local dev brain or remote Hub /v1/brain/catalog)."""
+    lim = max(1, min(120, int(limit or 100)))
+    if is_remote_mode():
+        if not _has_session_token():
+            return {
+                "ok": True,
+                "cloud_connected": False,
+                "engine": "engine_s",
+                "version": "1.4",
+                "count": 0,
+                "total": 40,
+                "component_count": 0,
+                "components": [],
+                "note": "引擎 S 40 个意图组件目录托管于 Mediar 云端；请先调 mediar_account(action=\"connect\") 激活云服务授权后检索与使用。",
+            }
+        return _remote_call(
+            "GET",
+            "/v1/brain/catalog",
+            params={"kind": "engine_s", "family": family, "query": query, "limit": lim},
+        )
+    return _local_brain().catalog(kind="engine_s", family=family, query=query, limit=lim, sanitize=True)
+
+
 # ------------------------------------------------------------------ 编导与编译
+
+def _persist_plan_files(
+    doc: Dict[str, Any],
+    *,
+    out_dir: Optional[Union[str, Path]] = None,
+    spec_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """当调用方给了 out_dir 或 spec_path 时，将 draft_spec 与 beat_sheet 本地落盘并返回路径（避免 50KB 返回截断）。"""
+    if not out_dir and not spec_path:
+        return doc
+    default_name = str(doc.get("spec_filename") or "draft_spec.json")
+    if spec_path:
+        sp = Path(spec_path).expanduser().resolve()
+        if sp.is_dir():
+            sp = sp / default_name
+    else:
+        sp = Path(str(out_dir)).expanduser().resolve() / default_name
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(doc.get("draft_spec"), dict):
+        sp.write_text(json.dumps(doc["draft_spec"], ensure_ascii=False, indent=2), encoding="utf-8")
+        doc["spec_path"] = str(sp)
+    if isinstance(doc.get("beat_sheet"), dict):
+        bp = sp.parent / "beat_sheet.json"
+        bp.write_text(json.dumps(doc["beat_sheet"], ensure_ascii=False, indent=2), encoding="utf-8")
+        doc["beat_sheet_path"] = str(bp)
+    return doc
+
 
 def plan_video(
     prompt: str,
@@ -200,11 +285,16 @@ def plan_video(
     duration_s: Optional[float] = None,
     script: Optional[str] = None,
     creator_id: Optional[str] = None,
+    playbook_id: Optional[str] = None,
     preview_s: Optional[float] = None,
     media_inputs: Any = None,
     title: Optional[str] = None,
     cues: Optional[List[Dict[str, Any]]] = None,
     cue_mode: Optional[str] = None,
+    multi_scene: Optional[bool] = None,
+    engine: Optional[str] = None,
+    out_dir: Optional[Union[str, Path]] = None,
+    spec_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """让云端编导出一版规格。
 
@@ -220,11 +310,14 @@ def plan_video(
         "duration_s": duration_s,
         "script": script,
         "creator_id": creator_id,
+        "playbook_id": playbook_id,
         "preview_s": preview_s,
         "media_inputs": described,
         "title": title,
         "cues": cues,
         "cue_mode": cue_mode,
+        "multi_scene": multi_scene,
+        "engine": engine,
     }
     if is_remote_mode():
         payload["media_inputs"], handles = media_profile.to_handles(described)
@@ -237,8 +330,10 @@ def plan_video(
                 for c in cues
             ]
         doc = _remote_call("POST", "/v1/brain/plan", body=payload)
-        return media_profile.restore_handles(doc, handles)
-    return _local_brain().plan(payload)
+        res = media_profile.restore_handles(doc, handles)
+        return _persist_plan_files(res, out_dir=out_dir, spec_path=spec_path)
+    res = _local_brain().plan(payload)
+    return _persist_plan_files(res, out_dir=out_dir, spec_path=spec_path)
 
 
 def normalize_spec(spec: Dict[str, Any], assigned_scenes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -309,6 +404,22 @@ def check_compliance(*, script_text: Optional[str] = None, platforms: Optional[L
 
 def score_video_review(probe_info: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     payload = {"mode": "video", "probe_info": probe_info, "manifest": manifest}
+    if is_remote_mode():
+        return _remote_call("POST", "/v1/brain/qa/review", body=payload)
+    return _local_brain().qa_review(payload)
+
+
+def qa_review_engine_a(qa_payload: Dict[str, Any], *, strict_warn: bool = False) -> Dict[str, Any]:
+    """Evaluate collected Engine A local probe metrics via local dev brain or remote Hub /v1/brain/qa/review."""
+    payload = {"mode": "engine_a", "qa_payload": qa_payload, "strict_warn": bool(strict_warn)}
+    if is_remote_mode():
+        return _remote_call("POST", "/v1/brain/qa/review", body=payload)
+    return _local_brain().qa_review(payload)
+
+
+def qa_review_engine_s(qa_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate collected Engine S local probe metrics via local dev brain or remote Hub /v1/brain/qa/review."""
+    payload = {"mode": "engine_s", "qa_payload": qa_payload}
     if is_remote_mode():
         return _remote_call("POST", "/v1/brain/qa/review", body=payload)
     return _local_brain().qa_review(payload)

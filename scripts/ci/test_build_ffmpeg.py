@@ -123,8 +123,16 @@ def main():
                   r.returncode == 1 and "loudnorm" in r.stdout and "xfade" in r.stdout and "libx264" in r.stdout, r.stdout + r.stderr)
             fake_bin(tmp / "src" / "ffmpeg")
 
-        # ④ 两个平台写进同一份清单
+        # ④ 两个平台写进同一份清单（从一份还没填过 ffmpeg 的底本清单起步，验证两个平台合并与去掉 pending）
         man = tmp / "manifest.json"
+        seed_ff = json.loads((ROOT / "packaging" / "components.json").read_text(encoding="utf-8"))
+        for _c in seed_ff["components"]:
+            if _c["name"] == "ffmpeg":
+                _c["version"] = "9.0"
+                _c["pending"] = "R-2 待编"
+                _c["notice"].pop("build_config", None)
+                _c["platforms"] = {"win-x64": {"url": None, "sha256": None, "size": None, "unpack": "zip", "root": "", "entries": {"ffmpeg": "bin/ffmpeg.exe", "ffprobe": "bin/ffprobe.exe"}, "pending": "R-2"}}
+        man.write_text(json.dumps(seed_ff, ensure_ascii=False), encoding="utf-8")
         B.build_ffmpeg("linux-x64", tmp / "pkg5", src=src, ffmpeg=ff, ffprobe=fp, source_url=url, check=False, manifest_out=man)
         src2 = fake_src(tmp / "src-mac", conf.replace("--enable-pthreads", "--enable-pthreads --enable-videotoolbox"))
         B.build_ffmpeg("mac-arm64", tmp / "pkg5", src=src2, ffmpeg=ff, ffprobe=fp, source_url=url, check=False, manifest_out=man)

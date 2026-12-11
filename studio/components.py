@@ -263,8 +263,16 @@ def running_core_entry(root: Path) -> Optional[Path]:
     """root（跑着的代码的根目录）是 MEDIAR_HOME/runtime/core/<版本>/ 时返回固定入口（没有就补上）；开发目录返回 None。"""
     try:
         base = (runtime_home() / "core").resolve()
-        if Path(root).resolve().parent != base or not (base / "current.txt").is_file():
+        if Path(root).resolve().parent != base:
             return None
+        if not (base / "current.txt").is_file():
+            cur = current("core")
+            ver = str((cur or {}).get("version") or "").strip()
+            if not ver or ver in (".", "..") or "/" in ver or "\\" in ver or not (base / ver).is_dir():
+                return None
+            tmp = base / f"current.txt.{os.getpid()}.tmp"
+            tmp.write_text(ver + "\n", encoding="utf-8")
+            os.replace(tmp, base / "current.txt")
     except OSError:
         return None
     return write_core_entry()

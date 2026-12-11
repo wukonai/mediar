@@ -21,6 +21,7 @@ from studio import REPO_ROOT, brain_client
 from studio.audio.audio_mix import mix_studio_audio
 from studio.engines.footage_edit import render_footage_edit_batch
 from studio.qa.aesthetic_review import review_video
+from studio.runtime import require_fe_primitives_enabled
 
 
 def _slug(text: str) -> str:
@@ -164,6 +165,7 @@ def _try_build_fcproj(
     fps: int = 30,
     voice_stem: Optional[Path] = None,
     bed_stem: Optional[Path] = None,
+    transition: str = "cut",
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Assemble a true multi-track FilmCraft `.fcproj` (V1 base/footage, V2 transparent RGBA overlays, A1 voice, A2 BGM+SFX)."""
     scripts_dir = str(REPO_ROOT / "scripts")
@@ -203,7 +205,7 @@ def _try_build_fcproj(
                 v2_paths.append(None)
 
         with fcmcp.FilmCraft(str(log_dir), log_name="fc_build.jsonl") as fc:
-            fc.run("file.newSequence", name=title, width=w, height=h, fps=fps, sampleRate=48000, video=2, audio=2)
+            fc.run("file.newSequence", name=title, width=w, height=h, fps=fps, sampleRate=48000, video=6, audio=2)
             v1_items = fc.run("file.import", paths=[str(p) for p in v1_paths])["items"]
             v2_nonnull = [(idx, p) for idx, p in enumerate(v2_paths) if p is not None]
             v2_item_map: Dict[int, Any] = {}
@@ -232,7 +234,7 @@ def _try_build_fcproj(
                     duration={"frame": nf},
                     audio=False,
                 )
-                if idx > 0 and res.get("clips"):
+                if idx > 0 and res.get("clips") and str(transition or "cut").strip().lower() not in ("cut", "hard_cut", "none", ""):
                     try:
                         fc.run("sequence.applyVideoTransition", clip=res["clips"][0], effect="cross_dissolve", frames=8, edge="in", align="center")
                     except Exception:
@@ -396,17 +398,54 @@ def _assemble_and_master(
                 pass
 
     stems = audio_info.get("stems") or {}
+    # Persist media referenced by `.fcproj` into `out_dir/project_media/` so cleaning `_studio_cache/` never makes `.fcproj` offline!
+    proj_media_dir = out_dir / "project_media"
+    proj_media_dir.mkdir(parents=True, exist_ok=True)
+    persisted_clips: List[Path] = []
+    persisted_scenes: List[Dict[str, Any]] = []
+    for sc_item, cp in zip(scenes, clips):
+        sc_cp = dict(sc_item)
+        dst_cp = proj_media_dir / cp.name
+        if cp.is_file() and cp.resolve() != dst_cp.resolve():
+            shutil.copy2(cp, dst_cp)
+        persisted_clips.append(dst_cp if dst_cp.is_file() else cp)
+        tr = dict(sc_cp.get("tracks") or {})
+        if tr.get("v1") and Path(tr["v1"]).is_file():
+            dst_v1 = proj_media_dir / Path(tr["v1"]).name
+            if Path(tr["v1"]).resolve() != dst_v1.resolve():
+                shutil.copy2(tr["v1"], dst_v1)
+            tr["v1"] = str(dst_v1.resolve())
+        if tr.get("v2") and Path(tr["v2"]).is_file():
+            # Keep transparent overlay path if present, otherwise V1 composite clip in project_media stays online
+            tr["v2"] = str(Path(tr["v2"]).resolve())
+        sc_cp["tracks"] = tr
+        persisted_scenes.append(sc_cp)
+
+    v_stem_p = Path(stems["voice"]) if stems.get("voice") and Path(stems["voice"]).is_file() else None
+    b_stem_p = Path(stems["bed"]) if stems.get("bed") and Path(stems["bed"]).is_file() else None
+    if v_stem_p is not None:
+        dst_vs = proj_media_dir / "voice_master_stem.m4a"
+        ffmpeg_compat.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(v_stem_p), "-c:a", "aac", "-b:a", "192k", str(dst_vs)], capture_output=True)
+        if dst_vs.is_file():
+            v_stem_p = dst_vs
+    if b_stem_p is not None:
+        dst_bs = proj_media_dir / "bgm_sfx_stem.m4a"
+        ffmpeg_compat.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(b_stem_p), "-c:a", "aac", "-b:a", "192k", str(dst_bs)], capture_output=True)
+        if dst_bs.is_file():
+            b_stem_p = dst_bs
+
     fcproj_path, fcproj_tracks = _try_build_fcproj(
-        scenes,
-        clips,
+        persisted_scenes,
+        persisted_clips,
         durations,
         audio_wav,
         out_dir / f"{slug}.fcproj",
         title=title,
         ratio=ratio,
         fps=fps,
-        voice_stem=Path(stems["voice"]) if stems.get("voice") else None,
-        bed_stem=Path(stems["bed"]) if stems.get("bed") else None,
+        voice_stem=v_stem_p,
+        bed_stem=b_stem_p,
+        transition=trans_name,
     )
 
     manifest["outputs"] = {
@@ -422,11 +461,17 @@ def _assemble_and_master(
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     qa_report = review_video(final_mp4, manifest_path=manifest_file, out_grid=out_dir / f"{slug}_review_grid.png")
+    manifest["qa"] = qa_report
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "ok": qa_report["ok"],
         "title": title,
         "style": style["id"],
+        **({"creator_preset_v3": manifest["creator_preset_v3"]} if manifest.get("creator_preset_v3") else {}),
+        **({"source_video_id": manifest["source_video_id"]} if manifest.get("source_video_id") else {}),
+        **({"creator": manifest["creator"]} if manifest.get("creator") else {}),
+        **({"playbook": manifest["playbook"]} if manifest.get("playbook") else {}),
         "ratio": ratio,
         "duration_s": total_dur,
         "scene_count": len(scenes),
@@ -589,12 +634,27 @@ def _materialize_web_evidence(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dic
     by_url = {c["url"]: c for c in good_imgs}
     used_urls: set = set()
 
+    _EVIDENCE_SLOT_TYPES = frozenset({
+        "web_evidence_window", "chart_evidence_card", "hazard_audit_banner",
+        "cinema_still_card", "evidence_clip_cutaway", "viewport_evidence",
+    })
+
+    def _is_empty_evidence_slot(ev: Dict[str, Any]) -> bool:
+        if ev.get("img"):
+            return False
+        return bool(
+            "img" in ev
+            or ev.get("url")
+            or ev.get("layout") == "evidence_doc_board"
+            or ev.get("type") in _EVIDENCE_SLOT_TYPES
+        )
+
     def _slots(props: Dict[str, Any]) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for list_k in ("events", "boards", "zoom_events"):
             arr = props.get(list_k)
             if isinstance(arr, list):
-                rows.extend(ev for ev in arr if isinstance(ev, dict) and "img" in ev and not ev.get("img"))
+                rows.extend(ev for ev in arr if isinstance(ev, dict) and _is_empty_evidence_slot(ev))
         return rows
 
     def _paste(ev: Dict[str, Any], pick: Dict[str, Any]) -> None:
@@ -624,42 +684,114 @@ def _materialize_web_evidence(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dic
 
 
 def _apply_evidence_focus(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """事件带 ``focus`` 的证据图，按它裁出要给人看的那一块（裁好的图放缓存目录，原图不动）。"""
+    """事件带 ``focus`` 的证据图按规格取景裁好；手写/精简掉 ``anchor`` 或 ``focus`` 的证据板自动补齐时间窗与宽高比（不静默丢图）。"""
     from studio import evidence_focus
 
     scenes = spec.get("scenes")
     if not isinstance(scenes, list):
         return spec, []
-    wants = any(
-        isinstance(ev, dict) and isinstance(ev.get("focus"), dict) and ev.get("img")
-        for sc in scenes if isinstance(sc, dict) and isinstance(sc.get("props"), dict)
-        for list_k in evidence_focus.EVENT_LISTS
-        for ev in (sc["props"].get(list_k) or []) if isinstance(sc["props"].get(list_k), list)
-    )
-    if not wants:
+
+    has_any_ev = False
+    for sc in scenes:
+        if not isinstance(sc, dict) or not isinstance(sc.get("props"), dict):
+            continue
+        for list_k in evidence_focus.EVENT_LISTS:
+            arr = sc["props"].get(list_k)
+            if isinstance(arr, list) and any(isinstance(ev, dict) and ev.get("img") for ev in arr):
+                has_any_ev = True
+                break
+    if not has_any_ev:
         return spec, []
+
     spec_out = json.loads(json.dumps(spec, ensure_ascii=False))
     notes = evidence_focus.apply_to_spec(spec_out, work_dir / "evidence_focus")
+
+    # Fallback protection for stripped/simplified boards/events missing `focus` or `t0/t1`:
+    # measure real image aspect ratio and fill default timing window so screenshots are never silently blank!
+    for sc in spec_out.get("scenes") or []:
+        if not isinstance(sc, dict) or not isinstance(sc.get("props"), dict):
+            continue
+        sdur = max(1.5, float(sc.get("duration_s") or 15.0))
+        for list_k in evidence_focus.EVENT_LISTS:
+            arr = sc["props"].get(list_k)
+            if not isinstance(arr, list):
+                continue
+            n_arr = max(1, len(arr))
+            for idx_e, ev in enumerate(arr):
+                if not isinstance(ev, dict) or not ev.get("img"):
+                    continue
+                if ev.get("t0") is None or ev.get("t1") is None:
+                    seg_w = sdur / n_arr
+                    t0_fb = round(idx_e * seg_w, 3)
+                    t1_fb = round(min(sdur, (idx_e + 1) * seg_w), 3)
+                    ev.setdefault("t0", t0_fb)
+                    ev.setdefault("t1", max(t0_fb + 0.5, t1_fb))
+                if not ev.get("img_aspect"):
+                    p_img = Path(str(ev["img"])).expanduser()
+                    if p_img.is_file():
+                        sz = evidence_focus.probe_size(p_img)
+                        if sz and sz[0] > 0 and sz[1] > 0:
+                            ev["img_aspect"] = round(sz[0] / sz[1], 4)
     return spec_out, notes
 
 
+def coerce_spec_input(spec: Any = None, spec_path: Optional[Any] = None) -> Dict[str, Any]:
+    """统一解析 spec（支持原生 dict、JSON 字符串、本地 spec_path 文件路径、或完整 plan_video 返回对象）。"""
+    raw = spec
+    if (raw is None or raw == "") and spec_path:
+        raw = spec_path
+    if isinstance(raw, Path):
+        p = raw.expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"找不到规格文件：{p}")
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError("缺少出片规格：请传入 spec 对象或 spec_path 文件路径")
+        if s.startswith("{"):
+            try:
+                raw = json.loads(s)
+            except ValueError as exc:
+                raise ValueError(f"spec 字符串不是合法 JSON：{exc}（可直接传 plan_video 落盘的 spec_path）") from exc
+        else:
+            p = Path(s).expanduser().resolve()
+            if p.is_file():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            else:
+                raise FileNotFoundError(f"spec 既不是对象也不是已存在的规格文件路径：{s}")
+    if not isinstance(raw, dict):
+        raise ValueError(f"spec 必须是 JSON 对象或 spec_path 路径，收到 {type(raw).__name__}")
+    if "scenes" not in raw and isinstance(raw.get("draft_spec"), dict):
+        raw = raw["draft_spec"]
+    return dict(raw)
+
+
 def create_video(
-    spec: Dict[str, Any],
-    out_dir: Path,
+    spec: Any = None,
+    out_dir: Optional[Path] = None,
     *,
+    spec_path: Optional[Any] = None,
     concurrency: int = 3,
 ) -> Dict[str, Any]:
-    """一条逐词导演规格（plan_video 的 draft_spec）→ 1080p MP4 + .fcproj + 审片总览图。"""
+    """一条逐词导演规格（plan_video 的 draft_spec 或 spec_path）→ 1080p MP4 + .fcproj + 审片总览图。"""
+    require_fe_primitives_enabled()
+    spec = coerce_spec_input(spec, spec_path)
+    if out_dir is None:
+        from studio import workspace as studio_workspace
+        out_dir = studio_workspace.new_output_dir("videos", str(spec.get("title") or ""))
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / "_studio_cache"
+    proj_media_dir = out_dir / "project_media"
     work_dir.mkdir(parents=True, exist_ok=True)
+    proj_media_dir.mkdir(parents=True, exist_ok=True)
 
-    # Auto-materialize any live official webpage `evidence_urls` into crisp 2x highlighted PNGs
-    spec, web_evidence_meta = _materialize_web_evidence(spec, work_dir)
+    # Auto-materialize any live official webpage `evidence_urls` into persistent `project_media/` so `rerender_scene` never breaks after `_studio_cache` cleanup!
+    spec, web_evidence_meta = _materialize_web_evidence(spec, proj_media_dir)
 
-    # 证据图按规格写的取景裁好（没写就原样用）；要在取 raw_scenes 之前做，后面渲染用的是裁好的那份
-    spec, evidence_focus_meta = _apply_evidence_focus(spec, work_dir)
+    # 证据图按规格写的取景裁好（存入持久化的 project_media/evidence_focus，删掉 _studio_cache 后局部重渲依然在线）
+    spec, evidence_focus_meta = _apply_evidence_focus(spec, proj_media_dir)
 
     raw_scenes = spec.get("scenes")
     if not isinstance(raw_scenes, list) or not raw_scenes:
@@ -828,6 +960,10 @@ def create_video(
         "title": title,
         "platform": str(spec.get("platform") or ("douyin" if ratio == "9x16" else "bilibili")),
         "playbook": spec.get("playbook"),
+        "creator_preset_v3": spec.get("creator_preset_v3"),
+        "source_video_id": spec.get("source_video_id"),
+        "creator": spec.get("creator"),
+        "vertical": spec.get("vertical"),
         "style": style["id"],
         "style_config": style,
         "ratio": ratio,
@@ -848,6 +984,7 @@ def create_video(
         "sfx": spec.get("sfx", True) is not False,
         "transition": spec.get("transition") or style.get("transition", "cut"),
         "transition_s": float(spec["transition_s"]) if "transition_s" in spec else float(style.get("transition_s", 0.0)),
+        **({"web_evidence": web_evidence_meta} if web_evidence_meta else {}),
         "scenes": scenes,
     }
     res = _assemble_and_master(manifest, work_dir, out_dir)
@@ -868,6 +1005,7 @@ def rerender_scene(
     updates: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Parametrically update ONE scene (text/props/template/style/duration/caption) and rebuild only that scene."""
+    require_fe_primitives_enabled()
     out_dir = Path(project_dir).resolve()
     manifest_file = out_dir / "studio_manifest.json"
     if not manifest_file.is_file():
@@ -883,8 +1021,302 @@ def rerender_scene(
     normalized = norm_rr["normalized_scene"]
     manifest["scenes"][target_idx] = normalized
 
-    # Re-render ONLY this one scene!
-    _render_scenes_batch([normalized], style, work_dir, fps=int(manifest.get("fps", 30)), concurrency=1, plan_token=norm_rr.get("plan_token"))
+    # Re-render ONLY this one scene; restore any cleaned sibling scene clips from persistent `project_media/` first!
+    scenes_cache = work_dir / "scenes"
+    scenes_cache.mkdir(parents=True, exist_ok=True)
+    proj_media_dir = out_dir / "project_media"
+    to_render = [normalized]
+    for idx_s, sc_other in enumerate(manifest["scenes"]):
+        if idx_s == target_idx:
+            continue
+        cached_mp4 = scenes_cache / f"{sc_other['id']}.mp4"
+        persisted_mp4 = proj_media_dir / f"{sc_other['id']}.mp4"
+        if not cached_mp4.is_file() and persisted_mp4.is_file():
+            shutil.copy2(persisted_mp4, cached_mp4)
+        if not cached_mp4.is_file():
+            to_render.append(sc_other)
+    _render_scenes_batch(
+        to_render, style, work_dir, fps=int(manifest.get("fps", 30)),
+        concurrency=min(4, max(1, len(to_render))), plan_token=norm_rr.get("plan_token"),
+    )
     res = _assemble_and_master(manifest, work_dir, out_dir)
     res["rerendered_scene"] = normalized["id"]
     return res
+
+
+def _preview_canvas_bg_and_props(sc: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Optional[Path]]:
+    """Resolve fast preview canvas background color, runtime HUD flags, and optional live background media for still preview."""
+    tid = str(sc.get("template_id") or "")
+    p = dict(sc.get("props") or {})
+    src_raw = p.get("src_media") or sc.get("bg_media")
+    if not src_raw and isinstance(p.get("clips"), list) and p["clips"]:
+        first_c = p["clips"][0]
+        src_raw = first_c.get("path") if isinstance(first_c, dict) else first_c
+    live_src = Path(str(src_raw)).expanduser().resolve() if src_raw and Path(str(src_raw)).expanduser().is_file() else None
+
+    if tid == "FE_14_whiteboard_progressive":
+        th = str(p.get("theme") or "paper_cream").lower()
+        bg = "#F6F1E7" if "parchment" in th else ("#F8FAFC" if "clinical" in th else ("#0F141D" if "dark_editorial" in th else ("#1B2026" if ("chalk" in th or "dark" in th) else "#FDFDFB")))
+        return bg, p, None
+    if tid == "FE_15_meme_essay_stream":
+        return "#050609", p, None
+    if tid == "FE_16_cinema_letterbox_commentary":
+        p["_has_live_video"] = bool(live_src)
+        return "#050608", p, live_src
+    if tid == "FE_17_screen_demo_zoom":
+        p["_has_live_screen"] = bool(live_src)
+        return "#0D1117", p, live_src
+    if tid == "FE_18_product_spec_compare":
+        has_dual = bool(
+            p.get("compare_media_a") and Path(str(p["compare_media_a"])).expanduser().is_file()
+            and p.get("compare_media_b") and Path(str(p["compare_media_b"])).expanduser().is_file()
+        )
+        p["_dual_live_compare"] = has_dual
+        p["_has_live_video"] = bool(live_src)
+        bg = "#F3F5F8" if str(p.get("theme") or "").lower() == "light_review" else "#0B0D12"
+        return bg, p, live_src
+    if tid == "FE_19_tactics_telestrator":
+        p["_has_match_video"] = bool(live_src)
+        return "#0A1018", p, live_src
+    if tid == "FE_20_dual_speaker_podcast":
+        has_dual = bool(
+            p.get("speaker_a_media") and Path(str(p["speaker_a_media"])).expanduser().is_file()
+            and p.get("speaker_b_media") and Path(str(p["speaker_b_media"])).expanduser().is_file()
+        )
+        if not has_dual and not live_src:
+            p["_audio_podcast_stage"] = True
+        return "#111012", p, live_src
+    if tid == "FE_21_cinematic_vlog_coach":
+        p["_has_live_footage"] = bool(live_src)
+        sm21 = str(p.get("sub_mode") or "fitness_coach").lower()
+        bg = "#F4F0E6" if sm21 == "poetic_craft" else ("#12161F" if sm21 == "fitness_coach" else "#0E1015")
+        return bg, p, live_src
+    return "#111318", p, live_src
+
+
+def render_preview_frames(
+    spec: Any = None,
+    out_dir: Optional[Path] = None,
+    *,
+    spec_path: Optional[Any] = None,
+    timestamps: Optional[List[float]] = None,
+    max_frames: int = 9,
+) -> Dict[str, Any]:
+    """3 秒级关键帧静帧预检：不编码整条视频、不混音，直接并发渲染各事件与高亮框的 1080p PNG 关键帧 + 总览拼图。"""
+    require_fe_primitives_enabled()
+    from studio import CHROME_HTML_RENDERER
+    from studio.local_render_server import EphemeralRenderServer
+    from studio.qa.visual_audit import compact_contact_sheet_jpg
+
+    spec_obj = coerce_spec_input(spec, spec_path)
+    if out_dir is None:
+        from studio import workspace as studio_workspace
+        out_dir = studio_workspace.new_output_dir("previews", str(spec_obj.get("title") or "preview"))
+    out_dir = Path(out_dir).expanduser().resolve()
+    frames_dir = out_dir / "preview_frames"
+    work_dir = out_dir / "_preview_cache"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    spec_obj, web_ev = _materialize_web_evidence(spec_obj, work_dir)
+    spec_obj, focus_meta = _apply_evidence_focus(spec_obj, work_dir)
+    norm = brain_client.normalize_spec(spec_obj)
+    style = norm["style"]
+    ratio = norm["ratio"]
+    scenes = norm["scenes"]
+    w, h = (1920, 1080) if ratio == "16x9" else (1080, 1920)
+
+    # Compute cumulative scene start offsets
+    offsets: List[float] = []
+    acc = 0.0
+    for sc in scenes:
+        offsets.append(acc)
+        acc += float(sc["duration_s"])
+    total_dur = max(0.5, round(acc, 3))
+
+    # Pick target global timestamps (explicit OR auto-extracted from events/boards/highlights)
+    picks: List[Tuple[float, str]] = []
+    if timestamps:
+        for ts in timestamps[: max(1, min(16, int(max_frames or 9)))]:
+            gt = round(min(max(0.05, float(ts)), max(0.05, total_dur - 0.08)), 3)
+            picks.append((gt, f"{gt:.2f}s"))
+    else:
+        for sc, st0 in zip(scenes, offsets):
+            sd = float(sc["duration_s"])
+            sid = sc["id"]
+            p = sc.get("props") or {}
+            items = (
+                list(p.get("events") or [])
+                + list(p.get("boards") or [])
+                + list(p.get("zoom_events") or [])
+                + list(p.get("workout_steps") or [])
+            )
+            items = sorted((it for it in items if isinstance(it, dict) and it.get("t0") is not None), key=lambda x: float(x["t0"]))
+            if not items:
+                picks.append((round(st0 + min(sd * 0.5, max(0.2, sd - 0.1)), 3), f"{sid} mid"))
+                continue
+            for it in items:
+                it0 = float(it.get("t0", 0.0))
+                it1 = float(it.get("t1", min(sd, it0 + 2.5)))
+                mid_local = min(sd - 0.08, max(0.08, it0 + min(0.9, max(0.32, (it1 - it0) * 0.45))))
+                lbl = str(it.get("type") or it.get("layout") or sid)[:16]
+                picks.append((round(st0 + mid_local, 3), f"{sid} {lbl}"))
+                for hl in (it.get("highlights") or []):
+                    if isinstance(hl, dict) and hl.get("t0") is not None:
+                        ht = min(sd - 0.08, max(0.08, float(hl["t0"]) + 0.36))
+                        picks.append((round(st0 + ht, 3), f"{sid} highlight"))
+        # Deduplicate close timestamps (< 0.35s apart) and cap to max_frames
+        dedup: List[Tuple[float, str]] = []
+        for gt, lbl in sorted(picks, key=lambda x: x[0]):
+            if dedup and abs(gt - dedup[-1][0]) < 0.35 and "highlight" not in lbl:
+                continue
+            dedup.append((gt, lbl))
+        limit_n = max(1, min(16, int(max_frames or 9)))
+        if len(dedup) > limit_n:
+            idxs = sorted({round(i * (len(dedup) - 1) / max(1, limit_n - 1)) for i in range(limit_n)})
+            dedup = [dedup[i] for i in idxs]
+        picks = dedup or [(round(min(0.8, total_dur * 0.5), 3), "s01")]
+
+    tids = sorted({sc["template_id"] for sc in scenes if sc.get("template_id")})
+    bundle = brain_client.fetch_render_bundle("footage_edit", tids, plan_token=norm.get("plan_token"))
+
+    jobs: List[Dict[str, Any]] = []
+    frame_records: List[Dict[str, Any]] = []
+    composite_tasks: List[Tuple[Path, Path, Path]] = []
+
+    with EphemeralRenderServer({"footage_edit": bundle}) as srv:
+        shell_url = srv.shell_url("footage_edit")
+        for idx, (gt, lbl) in enumerate(picks, start=1):
+            # Map global timestamp to (scene, local_t)
+            sc_idx = 0
+            for k in range(len(scenes)):
+                if k == len(scenes) - 1 or gt < offsets[k + 1] - 1e-4:
+                    sc_idx = k
+                    break
+            sc = scenes[sc_idx]
+            local_t = round(max(0.0, min(float(sc["duration_s"]) - 0.04, gt - offsets[sc_idx])), 3)
+            cbg, hud_props, live_src = _preview_canvas_bg_and_props(sc)
+            out_png = frames_dir / f"preview_{idx:02d}_{gt:.2f}s.png"
+            omit_bg = live_src is not None
+            hud_out = (work_dir / f"hud_{idx:02d}.png") if omit_bg else out_png
+            hud_spec = srv.rewrite_spec_media(
+                {
+                    "template_id": sc["template_id"],
+                    "ratio": ratio,
+                    "duration_s": float(sc["duration_s"]),
+                    "accent": sc.get("caption_accent") or style.get("accent") or "#FF6A00",
+                    "props": hud_props,
+                    "captions": sc.get("captions") or [],
+                    **({} if omit_bg else {"canvas_bg": cbg}),
+                },
+                base_dir=work_dir,
+            )
+            jobs.append({
+                "id": f"pv_{idx:02d}",
+                "mode": "still",
+                "stageShell": shell_url,
+                "width": w,
+                "height": h,
+                "seekSec": local_t,
+                "omitBackground": omit_bg,
+                "format": "png",
+                "templateSpec": hud_spec,
+                "outPath": str(hud_out),
+            })
+            if omit_bg and live_src is not None:
+                bg_png = work_dir / f"bg_{idx:02d}.png"
+                ffmpeg_compat.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{local_t:.2f}", "-i", str(live_src),
+                        "-frames:v", "1",
+                        "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+                        str(bg_png),
+                    ],
+                    capture_output=True,
+                )
+                composite_tasks.append((bg_png, hud_out, out_png))
+            frame_records.append({
+                "index": idx,
+                "at_s": gt,
+                "scene_id": sc["id"],
+                "local_s": local_t,
+                "template_id": sc["template_id"],
+                "label": lbl,
+                "path": str(out_png),
+            })
+
+        jobs_file = work_dir / "preview_jobs.json"
+        jobs_file.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+        node_bin = ffmpeg_compat.resolve("node") or "node"
+        r = ffmpeg_compat.run(
+            [node_bin, str(CHROME_HTML_RENDERER), "--jobs", str(jobs_file), "--concurrency", str(min(4, max(1, len(jobs))))],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"关键帧预览渲染失败（exit {r.returncode}）：\n{r.stderr[-1200:]}")
+
+    for bg_p, hud_p, dst_p in composite_tasks:
+        if bg_p.is_file() and hud_p.is_file():
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(bg_p), "-i", str(hud_p),
+                    "-filter_complex", "[0:v][1:v]overlay=0:0",
+                    "-frames:v", "1", str(dst_p),
+                ],
+                check=True,
+            )
+        elif hud_p.is_file():
+            shutil.copy2(hud_p, dst_p)
+
+    # Assemble high-res preview sheet
+    sheet_png = out_dir / "preview_sheet.png"
+    valid_pngs = [Path(fr["path"]) for fr in frame_records if Path(fr["path"]).is_file()]
+    if len(valid_pngs) == 1:
+        shutil.copy2(valid_pngs[0], sheet_png)
+    elif len(valid_pngs) >= 2:
+        n_p = len(valid_pngs)
+        cols = 3 if n_p >= 5 else 2
+        rows = (n_p + cols - 1) // cols
+        cell_w = 640 if ratio == "9x16" else 960
+        scaled: List[Path] = []
+        for k_i, vp in enumerate(valid_pngs):
+            sp = work_dir / f"cell_{k_i:02d}.png"
+            ffmpeg_compat.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(vp), "-vf", f"scale={cell_w}:-2:flags=lanczos", str(sp)],
+                check=True,
+            )
+            scaled.append(sp)
+        while len(scaled) < cols * rows:
+            scaled.append(scaled[-1])
+        in_args: List[str] = []
+        for sp in scaled:
+            in_args += ["-i", str(sp)]
+        st_in = "".join(f"[{i}:v]" for i in range(len(scaled)))
+        lay = []
+        for idx_l in range(len(scaled)):
+            ri, ci = divmod(idx_l, cols)
+            xe = "0" if ci == 0 else "+".join(f"w{c}" for c in range(ci))
+            ye = "0" if ri == 0 else "+".join(f"h{r_k * cols}" for r_k in range(ri))
+            lay.append(f"{xe}_{ye}")
+        ffmpeg_compat.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *in_args, "-filter_complex", f"{st_in}xstack=inputs={len(scaled)}:layout={'|'.join(lay)}:fill=0x111111[g]", "-map", "[g]", str(sheet_png)],
+            check=True,
+        )
+    sheet_jpg = compact_contact_sheet_jpg(sheet_png) if sheet_png.is_file() else sheet_png
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return {
+        "ok": True,
+        "title": str(spec_obj.get("title") or ""),
+        "ratio": ratio,
+        "duration_s": total_dur,
+        "scene_count": len(scenes),
+        "frame_count": len(frame_records),
+        "frames": frame_records,
+        "preview_sheet": str(sheet_png),
+        "preview_sheet_jpg": str(sheet_jpg),
+        "out_dir": str(out_dir),
+        **({"web_evidence": web_ev} if web_ev else {}),
+        **({"evidence_focus": focus_meta} if focus_meta else {}),
+    }

@@ -29,7 +29,7 @@ if [ "$addpath" = 1 ]; then
   case "$(uname -s)" in Darwin) rc="$HOME/.zprofile" ;; *) rc="$HOME/.profile" ;; esac
   if ! grep -q '# >>> mediar >>>' "$rc" 2>/dev/null; then
     printf '\n# >>> mediar >>>\nexport PATH="%s/bin:$PATH"\n# <<< mediar <<<\n' "$home" >> "$rc"
-    echo "已把 $home/bin 加进 PATH（写在 $rc；新开的终端生效）"
+    echo "已把 ${home}/bin 加进 PATH（写在 ${rc}；新开的终端生效）"
   fi
 fi
 "$home/bin/mediar" doctor >/dev/null 2>&1 && echo "体检通过：运行 mediar doctor 看详情" || echo "装好了，但体检有提醒：运行 $home/bin/mediar doctor 看详情"

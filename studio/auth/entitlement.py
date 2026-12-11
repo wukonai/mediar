@@ -451,15 +451,27 @@ def resolve_entitlement(
             "billing_owner": "mediar_hub",
         }
 
+    reason_code = str(lease_check.get("reason", "unauthorized"))
+    next_actions = (
+        [{"tool": "mediar_account", "action": "connect"}, {"tool": "mediar_account", "action": "wait"}]
+        if reason_code == "no_lease_file"
+        else [{"tool": "mediar_account", "action": "account_center"}]
+    )
+    hint_msg = (
+        "本机尚未同步 mediar 授权租约（如已在网页激活，请调 mediar_account 的 connect + wait 同步本机授权）。"
+        if reason_code == "no_lease_file"
+        else "当前 mediar 授权已到期或尚未开通订阅，请调 mediar_account(action=\"account_center\") 续期或开通。"
+    )
     return {
         "ok": False,
         "enforced": True,
         "mode": eff_mode,
         "source": "unauthorized",
         "lease_path": str(lp),
-        "reason": lease_check.get("reason", "unauthorized"),
+        "reason": reason_code,
         "plan": lease_check.get("plan"),
-        "hint": "这个功能要有效的 mediar 订阅：连接 mediar 账号（mediar auth login，或让 agent 调 mediar_account），没订阅就在账号中心开通。",
+        "next_actions": next_actions,
+        "hint": hint_msg,
     }
 
 

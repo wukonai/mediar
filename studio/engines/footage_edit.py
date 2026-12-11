@@ -7,6 +7,7 @@ plan_video 排好的一条规格只有一个场景，template_id 是 FE_12–FE_
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from studio import CHROME_HTML_RENDERER, TEMPLATES_CLOUD_ROOT, brain_client, ffmpeg_compat
 from studio.color.presets import COLOR_GRADES
 from studio.local_render_server import EphemeralRenderServer
+from studio.runtime import require_fe_primitives_enabled
 
 FOOTAGE_HUD_HTML = TEMPLATES_CLOUD_ROOT / "engine_fe" / "footage_hud.html"
 _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -585,46 +587,104 @@ def _render_fe_16_cinema_letterbox_commentary(
     fps: int,
     grade_id: str,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """FE_16_cinema_letterbox_commentary: 2.35:1 CinemaScope letterbox container over optional real clip."""
+    """FE_16_cinema_letterbox_commentary: 2.35:1 CinemaScope letterbox container over optional real clip(s)."""
     p = dict(sc.get("props") or {})
     dur = float(sc["duration_s"])
     out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
-    src_raw = p.get("src_media") or sc.get("bg_media")
-    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
-    if src and src.is_file():
+    seg_dir = work_dir / f"{sc['id']}_fe16"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    pool: List[Tuple[Path, float]] = []
+    for item in list(p.get("clips") or []):
+        if isinstance(item, (str, Path)):
+            mp, st = Path(item).expanduser().resolve(), 0.0
+        elif isinstance(item, dict):
+            mp = Path(item.get("media") or item.get("path") or "").expanduser().resolve()
+            st = float(item.get("start_s", 0.0) or 0.0)
+        else:
+            continue
+        if mp.is_file():
+            pool.append((mp, st))
+    if not pool:
+        src_raw = p.get("src_media") or sc.get("bg_media")
+        src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
+        if src and src.is_file():
+            pool.append((src, float(p.get("start_s", 0.0) or 0.0)))
+
+    if pool:
         bar_h = int(round(height * 0.122 / 2) * 2)  # 132px top & bottom on 1080p -> exact 2.35:1 aperture (1920x816)
         ap_h = height - 2 * bar_h
-        fc = (
-            f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
-            f"[0:v]fps={fps},scale={width}:{ap_h}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{ap_h}:'(iw-{width})/2':'(ih-{ap_h})/2',setsar=1[mid];"
-            f"[bg][mid]overlay=0:{bar_h}:shortest=1,format=yuv420p[v]"
-        )
-        ffmpeg_compat.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-stream_loop", "-1", "-i", str(src),
-                "-t", f"{dur:.3f}",
-                "-filter_complex", fc,
-                "-map", "[v]", "-an",
-                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-                str(out_raw),
-            ],
-            check=True,
-        )
+        if len(pool) >= 2:
+            n_segs = min(len(pool), max(2, int(round(dur / 4.2))))
+            seg_d = dur / n_segs
+            seg_paths: List[Path] = []
+            for idx in range(n_segs):
+                mp, st = pool[idx % len(pool)]
+                sp = seg_dir / f"clip_{idx:02d}.mp4"
+                _prepare_clean_clip(
+                    mp, sp, width=width, height=ap_h, duration_s=seg_d, start_s=st, fps=fps,
+                    grade_id="none", push_pct_per_s=0.45 if idx % 2 == 0 else -0.4, vignette=False,
+                )
+                seg_paths.append(sp)
+            lst = seg_dir / "concat.txt"
+            lst.write_text("".join(f"file '{sp.resolve()}'\n" for sp in seg_paths), encoding="utf-8")
+            mid_mp4 = seg_dir / "mid_concat.mp4"
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(lst),
+                    "-t", f"{dur:.3f}",
+                    "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                    str(mid_mp4),
+                ],
+                check=True,
+            )
+            fc = (
+                f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
+                f"[bg][0:v]overlay=0:{bar_h}:shortest=1,format=yuv420p[v]"
+            )
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(mid_mp4),
+                    "-t", f"{dur:.3f}",
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-an",
+                    "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                    str(out_raw),
+                ],
+                check=True,
+            )
+        else:
+            src_one, st_one = pool[0]
+            mid_one = seg_dir / "mid_single.mp4"
+            _prepare_clean_clip(
+                src_one, mid_one, width=width, height=ap_h, duration_s=dur, start_s=st_one, fps=fps,
+                grade_id="none", push_pct_per_s=0.45, vignette=False,
+            )
+            fc = (
+                f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
+                f"[bg][0:v]overlay=0:{bar_h}:shortest=1,format=yuv420p[v]"
+            )
+            ffmpeg_compat.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(mid_one),
+                    "-t", f"{dur:.3f}",
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-an",
+                    "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                    str(out_raw),
+                ],
+                check=True,
+            )
+        p["_has_live_video"] = True
     else:
-        ffmpeg_compat.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", f"color=c=#050608:s={width}x{height}:r={fps}:d={dur:.3f}",
-                "-an",
-                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-                str(out_raw),
-            ],
-            check=True,
-        )
+        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#050608")
+        p["_has_live_video"] = False
     return out_raw, p
 
 
@@ -841,7 +901,7 @@ def _render_fe_18_product_spec_compare(
         )
         p["_has_live_video"] = True
     else:
-        bg_hex = "#F5F4EF" if str(p.get("theme") or "").lower() == "light_review" else "#0B0D12"
+        bg_hex = "#F3F5F8" if str(p.get("theme") or "").lower() == "light_review" else "#0B0D12"
         _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color=bg_hex)
         p["_has_live_video"] = False
 
@@ -1054,6 +1114,7 @@ def render_footage_edit_batch(
     plan_token: Optional[str] = None,
 ) -> List[Path]:
     """Render a batch of Engine 1 (`footage_edit`) scenes: ffmpeg video edit + Chrome transparent HUD overlay."""
+    require_fe_primitives_enabled()
     scenes_dir = work_dir / "scenes"
     overlays_dir = work_dir / "overlays"
     fe_work = work_dir / "fe_work"
@@ -1076,24 +1137,52 @@ def render_footage_edit_batch(
 
         if tid == "FE_12_evidence_over_presenter":
             base_vid, hud_props = _render_fe_12_evidence_over_presenter(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg, canvas_bg = True, None
         elif tid == "FE_13_vertical_shell_presenter":
             base_vid, hud_props = _render_fe_13_vertical_shell_presenter(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg, canvas_bg = True, None
         elif tid == "FE_14_whiteboard_progressive":
             base_vid, hud_props = _render_fe_14_whiteboard_progressive(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            wb_theme = str(hud_props.get("theme") or "paper_cream").lower()
+            if "parchment" in wb_theme:
+                canvas_bg = "#F6F1E7"
+            elif "clinical" in wb_theme:
+                canvas_bg = "#F8FAFC"
+            elif "dark_editorial" in wb_theme:
+                canvas_bg = "#0F141D"
+            elif "chalk" in wb_theme or "dark" in wb_theme:
+                canvas_bg = "#1B2026"
+            else:
+                canvas_bg = "#FDFDFB"
+            has_live_bg = False
         elif tid == "FE_15_meme_essay_stream":
             base_vid, hud_props = _render_fe_15_meme_essay_stream(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg, canvas_bg = False, "#000000"
         elif tid == "FE_16_cinema_letterbox_commentary":
             base_vid, hud_props = _render_fe_16_cinema_letterbox_commentary(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_has_live_video"))
+            canvas_bg = None if has_live_bg else "#050608"
         elif tid == "FE_17_screen_demo_zoom":
             base_vid, hud_props = _render_fe_17_screen_demo_zoom(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_has_live_screen") or hud_props.get("_pip_rect"))
+            canvas_bg = None if has_live_bg else "#0D1117"
         elif tid == "FE_18_product_spec_compare":
             base_vid, hud_props = _render_fe_18_product_spec_compare(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_has_live_video") or hud_props.get("_dual_live_compare"))
+            canvas_bg = None if has_live_bg else ("#F3F5F8" if str(hud_props.get("theme") or "").lower() == "light_review" else "#0B0D12")
         elif tid == "FE_19_tactics_telestrator":
             base_vid, hud_props = _render_fe_19_tactics_telestrator(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_has_match_video"))
+            canvas_bg = None if has_live_bg else "#0A1018"
         elif tid == "FE_20_dual_speaker_podcast":
             base_vid, hud_props = _render_fe_20_dual_speaker_podcast(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_dual_cam_layout") or hud_props.get("_single_cam_interview"))
+            canvas_bg = None if has_live_bg else "#111012"
         elif tid == "FE_21_cinematic_vlog_coach":
             base_vid, hud_props = _render_fe_21_cinematic_vlog_coach(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
+            has_live_bg = bool(hud_props.get("_has_live_footage"))
+            sm21 = str(hud_props.get("sub_mode") or "fitness_coach").lower()
+            canvas_bg = None if has_live_bg else ("#F4F0E6" if sm21 == "poetic_craft" else ("#12161F" if sm21 == "fitness_coach" else "#0E1015"))
         else:
             raise ValueError(f"出片只认逐词导演的原语 FE_12–FE_21，收到 '{tid}'：请先调 plan_video，把它返回的 draft_spec 原样交给 create_video")
 
@@ -1108,6 +1197,7 @@ def render_footage_edit_batch(
                 "highlight": str(sc.get("caption_highlight") or ""),
             }]
 
+        emit_alpha = has_live_bg or (os.environ.get("MEDIAR_EMIT_ALPHA_OVERLAY") == "1")
         hud_spec = {
             "template_id": tid,
             "ratio": sc["ratio"],
@@ -1115,25 +1205,44 @@ def render_footage_edit_batch(
             "accent": sc.get("caption_accent") or style.get("accent") or "#FF6A00",
             "props": hud_props,
             "captions": caps or [],
+            **({"canvas_bg": canvas_bg} if (not emit_alpha and canvas_bg) else {}),
         }
-        ov_mov = overlays_dir / f"{sc['id']}_overlay.mov"
-        sc["tracks"] = {"v1": str(base_vid.resolve()), "v2": str(ov_mov.resolve())}
-        hud_jobs.append({
-            "id": sc["id"],
-            "mode": "clip",
-            "stageShell": str(FOOTAGE_HUD_HTML),
-            "width": w,
-            "height": h,
-            "fps": fps,
-            "durationS": float(sc["duration_s"]),
-            "omitBackground": True,
-            "bgVideo": str(base_vid),
-            "outOverlayMov": str(ov_mov),
-            "templateSpec": hud_spec,
-            "outVideo": str(clip_path),
-            "outPath": str(clip_path),
-            "qaPath": str(qa_dir / f"{sc['id']}_layout.json"),
-        })
+        if emit_alpha:
+            ov_mov = overlays_dir / f"{sc['id']}_overlay.mov"
+            sc["tracks"] = {"v1": str(base_vid.resolve()), "v2": str(ov_mov.resolve())}
+            hud_jobs.append({
+                "id": sc["id"],
+                "mode": "clip",
+                "stageShell": str(FOOTAGE_HUD_HTML),
+                "width": w,
+                "height": h,
+                "fps": fps,
+                "durationS": float(sc["duration_s"]),
+                "omitBackground": True,
+                "bgVideo": str(base_vid),
+                "outOverlayMov": str(ov_mov),
+                "templateSpec": hud_spec,
+                "outVideo": str(clip_path),
+                "outPath": str(clip_path),
+                "qaPath": str(qa_dir / f"{sc['id']}_layout.json"),
+            })
+        else:
+            # Pure HTML-canvas scene (no live video behind HUD): direct opaque MJPEG pipe + parallel frame chunking (5-10x faster, zero 600MB ProRes temp bloat)
+            sc["tracks"] = {"v1": str(clip_path.resolve())}
+            hud_jobs.append({
+                "id": sc["id"],
+                "mode": "clip",
+                "stageShell": str(FOOTAGE_HUD_HTML),
+                "width": w,
+                "height": h,
+                "fps": fps,
+                "durationS": float(sc["duration_s"]),
+                "omitBackground": False,
+                "templateSpec": hud_spec,
+                "outVideo": str(clip_path),
+                "outPath": str(clip_path),
+                "qaPath": str(qa_dir / f"{sc['id']}_layout.json"),
+            })
 
     if hud_jobs:
         tids = sorted({str(j["templateSpec"]["template_id"]) for j in hud_jobs if j["templateSpec"].get("template_id")})
@@ -1146,8 +1255,9 @@ def render_footage_edit_batch(
             jobs_file = fe_work / "render_jobs_fe.json"
             jobs_file.write_text(json.dumps(hud_jobs, ensure_ascii=False, indent=2), encoding="utf-8")
             node_bin = ffmpeg_compat.resolve("node") or "node"
+            eff_conc = max(4, int(concurrency or 3)) if len(hud_jobs) <= 2 else max(1, min(concurrency, len(hud_jobs)))
             r = ffmpeg_compat.run(
-                [node_bin, str(CHROME_HTML_RENDERER), "--jobs", str(jobs_file), "--concurrency", str(max(1, min(concurrency, len(hud_jobs))))],
+                [node_bin, str(CHROME_HTML_RENDERER), "--jobs", str(jobs_file), "--concurrency", str(eff_conc)],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

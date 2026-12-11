@@ -254,8 +254,9 @@ def run_e2e(work: Path, real: str):
         calls = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
         leaked = [c for c in calls if "libx264" in c or any(re.search(r"(^|[,;\]\s])eq=", x) for x in c)]
         check(f"4. 到假 ffmpeg 的 {len(calls)} 条命令里没有一条带 libx264 或 eq", calls and not leaked, leaked[:3])
-        check("4. 每条编码命令用的是 libopenh264", all("libopenh264" in c for c in calls if "-c:v" in c and "copy" not in c
-                                                         and "prores_ks" not in c and "png" not in c),
+        check("4. 每条编码命令用的是本平台 LGPL H.264 编码器（libopenh264 / h264_videotoolbox / h264_mf）",
+              all(any(enc in c for enc in ("libopenh264", "h264_videotoolbox", "h264_mf"))
+                  for c in calls if "-c:v" in c and "copy" not in c and "prores_ks" not in c and "png" not in c),
               [c for c in calls if "-c:v" in c][:3])
     finally:
         if old is None:

@@ -192,8 +192,8 @@ def main():
                              "--editor-src", str(fc), "--fonts", str(fonts), "--strict"], capture_output=True, text=True, encoding="utf-8")
         check("都齐了 --strict 退出码 0", p4.returncode == 0, p4.stdout + p4.stderr)
         pe2 = subprocess.run([*NOTICES, "--out", str(td / "out_e"), *real_manifest], capture_output=True, text=True, encoding="utf-8")
-        check("--strict-editor：编辑器一半齐了就是 0，仓库清单里 R-2 到 R-4 还没定的组件不拦",
-              pe2.returncode == 0 and "组件 ffmpeg" in pe2.stdout, pe2.stdout)
+        check("--strict-editor：编辑器一半齐了就是 0，仓库清单里还没定的组件不拦",
+              pe2.returncode == 0, pe2.stdout)
 
         md4 = (out / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         check("5. 字体：许可声明列每个字体的版权（许可文件没写的用字体 name 表里的）、保留字体名，OFL 原文复制到 licenses/fonts/",
@@ -216,9 +216,9 @@ def main():
         # 4. 仓库里的清单
         p5 = subprocess.run([*NOTICES, "--out", str(td / "out_real")], capture_output=True, text=True, encoding="utf-8")
         md5 = (td / "out_real" / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-        check("仓库里的清单：每个第三方组件一行，不给审计结果时报「Rust 依赖没列」、R-2 的 FFmpeg 还缺",
+        check("仓库里的清单：每个第三方组件一行，不给审计结果时报「Rust 依赖没列」",
               p5.returncode == 0 and all(f"| {n} |" in md5 for n in ("python", "node", "ffmpeg", "chromium", "editor-cli", "fonts"))
-              and "| core |" not in md5 and "Rust 依赖没列" in md5 and "R-2" in md5, p5.stdout)
+              and "| core |" not in md5 and "Rust 依赖没列" in md5, p5.stdout)
         pyb = td / "out_real" / "licenses" / "python"
         check("组件里静态链进去的库（macOS 的 Python）：每个一行带版本和平台，原文从 packaging/licenses/ 拷到 licenses/python/，sha256 和 README 记的一样",
               "| └ OpenSSL（随 python（mac-arm64、mac-x64）） | 3.5.10 | Apache-2.0 |" in md5

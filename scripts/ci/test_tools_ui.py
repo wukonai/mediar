@@ -112,8 +112,10 @@ def all_text(d: Path):
 
 def part_page():
     s = PP.summary()
-    check("1. 没配过：配音、数字人都是没配置、key 没填",
-          not s["tts"]["ready"] and not s["avatar"]["ready"] and not s["tts"]["has_key"] and s["tts"]["source"] == "unconfigured", s)
+    has_mac_say = bool(shutil.which("say"))
+    exp_tts_src = "local_fallback" if has_mac_say else "unconfigured"
+    check("1. 没配过：数字人没配置，配音无 key（macOS 落本机 say 兜底，其余平台没配置）",
+          (s["tts"]["ready"] == has_mac_say) and not s["avatar"]["ready"] and not s["tts"]["has_key"] and s["tts"]["source"] == exp_tts_src, s)
 
     page = PP.ProviderPage().start()
     try:
@@ -199,8 +201,9 @@ def part_page():
         page.close()
     doc = providers_doc()
     s = PP.summary()
-    check("1. 自己配过的那一种有「删掉这里的配置」；删了以后回到没配置，数字人还在",
-          f"value='{PP.CLEAR}'" in body and not doc.get("tts") and not s["tts"]["ready"] and s["avatar"]["ready"] and s["avatar"]["has_key"], (doc, s))
+    check("1. 自己配过的那一种有「删掉这里的配置」；删了以后回到默认状态，数字人还在",
+          f"value='{PP.CLEAR}'" in body and not doc.get("tts") and s["tts"]["source"] == exp_tts_src and not s["tts"]["has_key"]
+          and s["avatar"]["ready"] and s["avatar"]["has_key"], (doc, s))
 
     page = PP.ProviderPage(ttl_s=0.4).start()
     t0 = time.time()
@@ -388,9 +391,9 @@ def part_client(node, studio_doc):
          "click": ["ext-research"]},
         {"onboarding": "mediar-extensions", "queue": [0, {"at": time.time(), "extensions": ext_inst}, None, False, None, "empty"]},
         # rf[6]、rf[7]：设置「mediar 账号」的「导出排查包」（C-7）：没按过，按一下；打好了
-        # 队列：account.json 和错；SupportExport 的 mine、setup-support.json 和错、useForm 的 tick
-        {"settings": "mediar-account", "queue": [acct, None, None, None, "empty", 0], "click": ["support"]},
-        {"settings": "mediar-account", "queue": [acct, None, "w9", {"id": "w9", "action": "support", "state": "done",
+        # 队列：account.json 和错；ExternalMcpSection 的 11 个槽位；SupportExport 的 mine、setup-support.json 和错、useForm 的 tick
+        {"settings": "mediar-account", "queue": [acct, None, None, "empty", None, None, "", "", None, "empty", None, "empty", 0, None, None, "empty", 0], "click": ["support"]},
+        {"settings": "mediar-account", "queue": [acct, None, None, "empty", None, None, "", "", None, "empty", None, "empty", 0, "w9", {"id": "w9", "action": "support", "state": "done",
                                                                      "path": "/w/support/20261203-排查包/mediar-support-20261203.zip",
                                                                      "folder": "/w/support/20261203-排查包"}, None, 0]},
     ]
@@ -444,8 +447,8 @@ def part_client(node, studio_doc):
     check("4. 设置「配音和数字人」：服务、来源、音色、key 已填；数字人没配置", "minimax（你自己的配置）" in t[7] and "female-1" in t[7]
           and "已填" in t[7] and "没配置" in t[7] and KEY not in t[7], t[7])
     links = r[8].get("links", [])
-    check("4. 设置「配音和数字人」：等保存时给「在浏览器里打开」本机网页", any(x["href"] == pending["url"] and x["rel"] == "noopener noreferrer" for x in links)
-          and "10 分钟内保存一次有效" in t[8], (links, t[8]))
+    check("4. 设置「配音和数字人」：等保存时打开应用内配置卡片（全程不经过外部浏览器）",
+          not links and "已打开应用内配置卡片" in t[8] and "配置配音和数字人" in t[8], (links, t[8]))
     a9 = {x["id"]: x["disabled"] for x in r[9].get("actions", [])}
     check("4. 右栏「拆参考视频」在桌面壳里：路径框旁边有「选择视频…」，按了打开系统的选文件窗口；网页版（r[4]）没有这个按钮",
           a9.get("dissect-pick") is False and r[9].get("picks") == 1 and "选择视频…" in t[9] and "选一个，或者填完整路径" in t[9]
@@ -480,7 +483,8 @@ def part_client(node, studio_doc):
     check("4. 设置「配音和数字人」：有设置表单时给「修改」按钮（能按），不再给终端里的命令",
           rf[0].get("edit") == [{"disabled": False}] and "mediar setup providers" not in tf[0], (rf[0].get("edit"), tf[0]))
     check("4. 设置「配音和数字人」：没保存成写原因", "10 分钟内没有保存" in tf[1] and rf[1].get("edit") == [{"disabled": False}], (rf[1].get("edit"), tf[1]))
-    check("4. 设置「配音和数字人」：等保存时不画「修改」，给网页链接", not rf[2].get("edit") and any(x["href"] == pending["url"] for x in rf[2].get("links", [])),
+    check("4. 设置「配音和数字人」：等保存时不画「修改」，显示应用内配置卡片且不弹外部链接",
+          not rf[2].get("edit") and not rf[2].get("links") and "已打开应用内配置卡片" in tf[2],
           rf[2])
     a3 = {x["id"]: x["disabled"] for x in rf[3].get("actions", [])}
     check("4. 右栏「拆参考视频」没装、形态 1：「装（约 N MB）」直接经 setupRequest 起 mediar setup ext research，不往对话里发",

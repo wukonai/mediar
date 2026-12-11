@@ -9,9 +9,10 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 
 ## 零、三条红线
 
-1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。出片只走 `plan_video` → `create_video`。
+1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。当前生产通道走 `check_script` → `plan_video(engine="engine_a"|"engine_s")` → `configure_brand` → `render_engine_a` / `render_engine_s`（`FE_12–FE_21` / `create_video` 已临时关闭，质量优化后再开放）。
 2. **画面跟着口播走，不拿无关素材凑**：画面要的是和这句口播对得上的证据（官网截图、真实数据图、实物照片、录屏、口播视频本身）。缺证据时看 `plan_video` 返回的 `asset_requests` 去找创作者要，或用 `capture_web_evidence` 截官网，不要拿风景、空镜、讲座片段充数。AI 生成的示意图只画比喻、概念和道具（见第四节），不能顶替证据。
-3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`create_video` / `review_video` 返回的审片总览图要看一遍再交付。
+3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`render_engine_s` / `render_engine_a` / `review_video` 返回的审片总览图要看一遍再交付。
+4. **品牌 Slogan 与 UI 配色先向创作者确认**：使用引擎 S 或引擎 A 写稿、编排或出片前，必须先调 `configure_brand(action="get")` 检查是否已确认创作者专属品牌档案；未确认时，必须先向创作者询问并确认「频道名 / 片尾 Slogan」、「要不要开场口播身份句（或纯内容模式）」以及「UI 配色主题（`obsidian_gold` / `cobalt_tech` / `crimson_press` / `emerald_quant` / `violet_studio` / `signal_orange`）或自定义品牌 HEX 主色」，经创作者本人确认后调 `configure_brand(action="set", ...)` 保存（一次确认长期复用）。绝不擅自套用固定配色或默认口号。
 
 ## 一、流程
 
@@ -21,11 +22,9 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
    - 风格：创作者点名要某种风格时，先 `list_creator_presets_96(query=...)` 查到 `preset_id`，当 `creator_id` 传；没点名就让 `plan_video` 按素材形态和稿子自己选（结果里 `style_preset_96.why_selected` 写着为什么）。
    - 口播的时间：给 `words`（逐词时间）或 `srt`；都没有时本机用语音识别转写口播（要装「拆参考视频」扩展 research，文件不上传）。没装或转不了时 `warnings` 里写着原因和怎么装，时间按字数估；不想转写写 `media_inputs.transcribe=false`。
    - 没有口播稿、也转写不出来时返回 `needs_script=true`：向创作者要稿子，不要自己编内容。
-3. **看节拍表（`beat_sheet`）**：每句口播上了什么画面、锚在哪几个字上、哪张证据绑在哪句。
-   - `confidence=low` 的证据绑定要你核对；`unused_assets` 是没用上的素材（`unused_why` 写着为什么）；`asset_requests` 是缺的素材：`kind=evidence` 的要真材料（`ai_ok=false`），`kind=illustration` 的是可以生成的示意图（第四节）。
-   - 要改就传 `cues` 再规划一次：`{at: 口播里的原话, type: title | keyword | metric | evidence | illustration | cutaway | chapter | none, …}`。证据可以写 `crop` 和 `highlights`（都是占原图的百分比 0–100，box 要落在 crop 里）；长网页截图先看图再写 crop。`cue_mode=merge`（默认）时同一句同类的自动画面让位，`replace` 只用你写的。
-4. **出片（`create_video`）**：把 `draft_spec` 原样交进去。要 AI 配音时在规格上加 `tts`（配置见 `list_providers`），会先配音、再按配音的逐字时间重排画面；创作者自己有录音或口播视频时不配音。出 1080p MP4、可编辑 `.fcproj`、`studio_manifest.json` 和审片总览图。
-5. **验收和小改**：看审片总览图；字幕、某段的 props、时长这类小改用 `rerender_scene`；换稿子、换素材、换风格就改 `cues` 或 `media_inputs` 重新 `plan_video` 再出片。
+3. **看节拍表与模板清单（`beat_sheet`）**：默认走引擎 A（45 套全模态模板，输出 `engine_a_spec.json`），也可显式指定 `engine="engine_s"`（40 个意图组件，输出 `engine_s_spec.json`）。`FE_12–FE_21` 原语通道（`create_video` / `preview_video_frames` / `rerender_scene`）当前临时关闭，质量优化后再开放。
+4. **品牌确认与出片（`configure_brand` → `render_engine_a` / `render_engine_s`）**：先调 `configure_brand(action="get")`；确认品牌配色与 Slogan 后，配合 `case_dir` 调 `render_engine_a` 或 `render_engine_s` 产出 1080p 双画幅 MP4、可编辑 `.fcproj`、全栈 QA 报告和审片总览图。
+5. **验收和小改**：看审片总览图；引擎 S 增量微调可复用已渲舞台（`reuse_stages=True`），需要重写文稿或换构图结构时调整规格后重渲。
 6. **封面（`create_cover` / `check_cover`）**：8–12 字有冲突感的主标题，多比例出图，上线前 `check_cover`。
 7. **发布包（`create_publish_pack`）**：3 个候选标题（第一个是主标题）、简介、5–8 个标签，生成工作区 `publish/` 下的「发布包.md」。先修完 `fails` 再重跑；`warns` 里写「以后台为准」的提醒创作者自己核对。只出文字，不登录、不上传、不代发。
 

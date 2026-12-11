@@ -343,7 +343,7 @@ def _synth_single_text(
                 "voice_settings": {
                     "stability": float(cfg.get("stability", 0.46)),
                     "similarity_boost": float(cfg.get("similarity_boost", 0.80)),
-                    "speed": float(speed or 1.0),
+                    "speed": round(max(0.70, min(1.20, float(speed or 1.0))), 3),
                 },
             }
             body, _ = _http_request(url, headers=headers, json_body=payload)
@@ -420,6 +420,56 @@ def _record_cost(cfg: Dict[str, Any], meter: Dict[str, Any]) -> Dict[str, Any]:
     return cost_meter.record(entry)
 
 
+def estimate_natural_duration_s(text: str) -> float:
+    """按中英字数与标点停顿估算 1.0x 语速下的自然口播时长（秒）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return 0.0
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", raw))
+    en_words = len(re.findall(r"[A-Za-z0-9]+(?:[.\-+/][A-Za-z0-9]+)*", raw))
+    major_p = len(re.findall(r"[。！？!?；;\n]", raw))
+    minor_p = len(re.findall(r"[，,、：:]", raw))
+    return round(cjk / 4.25 + en_words * 0.38 + major_p * 0.36 + minor_p * 0.16 + 0.35, 2)
+
+
+def _fit_speed_for_target(
+    full_text: str,
+    target_s: Optional[float],
+    req_speed: Optional[float],
+    provider: str,
+    extra_gap_s: float = 0.0,
+) -> Tuple[float, Optional[Dict[str, Any]]]:
+    base_spd = float(req_speed if req_speed is not None else 1.0)
+    if not target_s or float(target_s) <= 0:
+        return base_spd, None
+    tgt = float(target_s)
+    usable_tgt = max(1.0, tgt - max(0.0, extra_gap_s))
+    est_1x = estimate_natural_duration_s(full_text)
+    if est_1x <= 0.1:
+        return base_spd, None
+    prov = (provider or "").lower()
+    lo_spd, hi_spd = (0.75, 1.20) if prov == "elevenlabs" else (0.80, 1.45)
+    raw_spd = est_1x / usable_tgt
+    chosen = base_spd if (req_speed is not None and abs(base_spd - 1.0) > 1e-3) else round(max(lo_spd, min(hi_spd, raw_spd)), 2)
+    est_at_chosen = round(est_1x / max(0.5, chosen) + max(0.0, extra_gap_s), 2)
+    rec_chars = max(10, int(round(usable_tgt * 4.25 * hi_spd * 0.90)))
+    cur_chars = _billable_chars(full_text)
+    need_trim = est_at_chosen > tgt * 1.06 and cur_chars > rec_chars
+    hint = (
+        f"文案约 {cur_chars} 字，按最大自然语速 {hi_spd}x 预计仍约 {est_at_chosen}s（目标 {tgt}s），建议精简至 ≤{rec_chars} 字"
+        if need_trim
+        else f"已按目标时长 {tgt}s 自动匹配语速 {chosen}x（1.0x 自然估算 {est_1x}s）"
+    )
+    return chosen, {
+        "target_duration_s": round(tgt, 2),
+        "estimated_1x_s": est_1x,
+        "applied_speed": chosen,
+        "recommended_max_chars": rec_chars,
+        "needs_script_trim": bool(need_trim),
+        "hint": hint,
+    }
+
+
 def synthesize_voice(
     *,
     out_path: Path,
@@ -427,6 +477,7 @@ def synthesize_voice(
     segments: Optional[Sequence[Dict[str, Any]]] = None,
     provider_config: Optional[Dict[str, Any]] = None,
     speed: float = 1.0,
+    target_duration_s: Optional[float] = None,
     language: str = "zh",
     gap_s: float = 0.16,
     sample_rate: int = 48000,
@@ -445,13 +496,30 @@ def synthesize_voice(
     words_path = Path(str(out_wav) + ".words.json")
 
     seg_list = [s for s in (segments or []) if str(s.get("text") or "").strip()]
+    joined_txt = "。".join(str(s["text"]).strip() for s in seg_list) if seg_list else str(text or "")
+    extra_gaps = max(0, len(seg_list) - 1) * float(gap_s) if seg_list else 0.0
+    eff_speed, fit_meta = _fit_speed_for_target(joined_txt, target_duration_s, speed, str(cfg.get("provider") or ""), extra_gaps)
+
     meter = _new_meter()
     if not seg_list:
         if not str(text or "").strip() and cfg.get("provider") != "passthrough":
             raise ValueError("必须提供 text 或 segments 才能合成配音")
         dur, words, tsrc = _synth_single_text(
-            str(text or ""), out_wav, cfg, speed=speed, language=language, sample_rate=sample_rate, meter=meter
+            str(text or ""), out_wav, cfg, speed=eff_speed, language=language, sample_rate=sample_rate, meter=meter
         )
+        # Local zero-cost `local_say` second-pass fine calibration when target_duration_s is requested
+        if fit_meta is not None and str(cfg.get("provider") or "").lower() == "local_say" and dur > 0.2:
+            tgt_s = float(fit_meta["target_duration_s"])
+            if abs(dur - tgt_s) / max(1.0, tgt_s) > 0.06 and abs(float(speed or 1.0) - 1.0) <= 1e-3:
+                refined = round(max(0.78, min(1.52, eff_speed * (dur / tgt_s))), 2)
+                if abs(refined - eff_speed) >= 0.04:
+                    eff_speed = refined
+                    fit_meta["applied_speed"] = eff_speed
+                    dur, words, tsrc = _synth_single_text(
+                        str(text or ""), out_wav, cfg, speed=eff_speed, language=language, sample_rate=sample_rate, meter=meter
+                    )
+        if fit_meta is not None:
+            fit_meta["actual_duration_s"] = dur
         seg_meta = [{"id": "s01", "text": str(text or ""), "start": 0.0, "end": dur, "duration_s": dur}]
         words_path.write_text(json.dumps({"words": words, "segments": seg_meta, "timing_source": tsrc}, ensure_ascii=False, indent=2), encoding="utf-8")
         return {
@@ -461,6 +529,8 @@ def synthesize_voice(
             "audio_path": str(out_wav),
             "words_path": str(words_path),
             "duration_s": dur,
+            "applied_speed": eff_speed,
+            **({"duration_fit": fit_meta} if fit_meta else {}),
             "sample_rate": sample_rate,
             "timing_source": tsrc,
             "words": words,
@@ -497,7 +567,7 @@ def synthesize_voice(
             if seg.get("audio_path"):
                 seg_cfg = {**seg_cfg, "provider": "passthrough", "audio_path": seg["audio_path"]}
             sdur, swords, tsrc = _synth_single_text(
-                stext, swav, seg_cfg, speed=float(seg.get("speed") or speed), language=language, sample_rate=sample_rate, meter=meter
+                stext, swav, seg_cfg, speed=float(seg.get("speed") or eff_speed), language=language, sample_rate=sample_rate, meter=meter
             )
             timing_sources.add(tsrc)
             for w in swords:
@@ -545,6 +615,8 @@ def synthesize_voice(
         json.dumps({"words": all_words, "segments": seg_meta, "timing_source": final_tsrc}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if fit_meta is not None:
+        fit_meta["actual_duration_s"] = total_dur
     return {
         "ok": True,
         "provider": cfg["provider"],
@@ -552,6 +624,8 @@ def synthesize_voice(
         "audio_path": str(out_wav),
         "words_path": str(words_path),
         "duration_s": total_dur,
+        "applied_speed": eff_speed,
+        **({"duration_fit": fit_meta} if fit_meta else {}),
         "sample_rate": sample_rate,
         "timing_source": final_tsrc,
         "words": all_words,

@@ -58,25 +58,42 @@ def _ffprobe_json(video_path: Path) -> Dict[str, Any]:
     return json.loads(r.stdout)
 
 
-def _measure_scene_lumas(video_path: Path, timestamps: List[float]) -> Dict[str, Any]:
-    """Sample per-scene mean grayscale luma (0..255) locally to detect bright↔dark flash cuts (G3)."""
+def _measure_scene_lumas(video_path: Path, timestamps: List[float], *, border_only: bool = False) -> Dict[str, Any]:
+    """Sample per-scene mean grayscale luma (0..255) locally to detect bright↔dark world flash cuts (G3).
+
+    When ``border_only=True`` (used for multi-act FE studio stages that display dark UI screenshots inside a light studio frame),
+    measures the outer 15% stage border ring so a dark product screenshot card inside a white cyclorama isn't misread as a dark-world cut.
+    """
     if not timestamps:
         return {}
     lumas: List[float] = []
+    W_S, H_S = 64, 36
     for t in timestamps:
         try:
             r = ffmpeg_compat.run(
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(video_path),
-                    "-frames:v", "1", "-vf", "scale=64:36,format=gray",
+                    "-frames:v", "1", "-vf", f"scale={W_S}:{H_S},format=gray",
                     "-f", "rawvideo", "-",
                 ],
                 capture_output=True,
                 timeout=15,
             )
             raw = r.stdout or b""
-            if r.returncode == 0 and raw:
+            if r.returncode == 0 and len(raw) == W_S * H_S:
+                if border_only:
+                    mx, my = int(W_S * 0.16), int(H_S * 0.16)
+                    ring = [
+                        raw[yy * W_S + xx]
+                        for yy in range(H_S)
+                        for xx in range(W_S)
+                        if xx < mx or xx >= W_S - mx or yy < my or yy >= H_S - my
+                    ]
+                    lumas.append(round(sum(ring) / max(1, len(ring)), 1))
+                else:
+                    lumas.append(round(sum(raw) / len(raw), 1))
+            elif r.returncode == 0 and raw:
                 lumas.append(round(sum(raw) / len(raw), 1))
         except Exception:
             continue
@@ -130,12 +147,14 @@ def build_contact_sheet(
     out_png: Path,
     timestamps: List[float],
     labels: Optional[List[str]] = None,
-    thumb_w: int = 640,
+    thumb_w: int = 960,
 ) -> Path:
-    """在本地用 ffmpeg 抽帧拼出带时间码的审片九宫格（视频不出本机）。"""
+    """在本地用 ffmpeg 抽帧拼出带时间码与事件标签的高清审片九宫格（视频不出本机，强制刷新不复用旧缓存）。"""
     video_path = Path(video_path).resolve()
     out_png = Path(out_png).resolve()
     out_png.parent.mkdir(parents=True, exist_ok=True)
+    out_png.unlink(missing_ok=True)
+    out_png.with_suffix(".jpg").unlink(missing_ok=True)
 
     ts = timestamps[:9] if timestamps else [0.5]
     n = len(ts)
@@ -250,18 +269,56 @@ def review_video(
     labels: List[str] = []
     if manifest and isinstance(manifest.get("scenes"), list) and manifest["scenes"]:
         scenes = manifest["scenes"]
-        sampled = scenes
-        if len(scenes) > 9:
-            idxs = sorted({round(i * (len(scenes) - 1) / 8) for i in range(9)})
-            sampled = [scenes[i] for i in idxs]
-        for s in sampled:
-            t0 = float(s.get("timeline_start_s", 0.0))
-            sd = float(s.get("duration_s", 3.0))
-            sample_t = min(max(0.1, dur - 0.15), t0 + sd * 0.68)
-            timestamps.append(round(sample_t, 2))
-            labels.append(str(s.get("template_id") or s.get("id") or "")[:18])
+        # When scene count is small (1-3 scenes in word_director), expand internal events/boards so contact sheet shows 6-9 rich key moments!
+        internal_pts: List[tuple[float, str]] = []
+        if len(scenes) < 5 and dur >= 5.0:
+            for s in scenes:
+                st0 = float(s.get("timeline_start_s", 0.0))
+                sd = float(s.get("duration_s", dur))
+                sid = str(s.get("id") or "s01")
+                tid_short = str(s.get("template_id") or "")[:5]
+                p_s = s.get("props") or {}
+                items = (
+                    list(p_s.get("events") or [])
+                    + list(p_s.get("boards") or [])
+                    + list(p_s.get("zoom_events") or [])
+                    + list(p_s.get("workout_steps") or [])
+                )
+                items = [it for it in items if isinstance(it, dict) and it.get("t0") is not None]
+                items.sort(key=lambda x: float(x.get("t0", 0.0)))
+                for it in items:
+                    it0 = float(it.get("t0", 0.0))
+                    it1 = float(it.get("t1", min(sd, it0 + 2.5)))
+                    mid = st0 + min(sd - 0.12, max(0.15, it0 + min(0.85, max(0.25, (it1 - it0) * 0.45))))
+                    kind_lbl = str(it.get("type") or it.get("layout") or it.get("step_label") or tid_short)[:16]
+                    internal_pts.append((round(min(max(0.1, dur - 0.15), mid), 2), f"{sid} {kind_lbl}"))
+        if len(internal_pts) >= 4:
+            picks = internal_pts
+            if len(picks) > 9:
+                idxs = sorted({round(i * (len(picks) - 1) / 8) for i in range(9)})
+                picks = [picks[i] for i in idxs]
+            timestamps = [t for t, _ in picks]
+            labels = [lbl for _, lbl in picks]
+        elif len(scenes) == 1 and dur >= 6.0:
+            tid_short = str(scenes[0].get("template_id") or "s01")[:16]
+            n_grid = 9 if dur >= 36.0 else 6
+            for i in range(n_grid):
+                t = (i + 0.5) * dur / n_grid
+                timestamps.append(round(min(max(0.1, t), max(0.1, dur - 0.15)), 2))
+                labels.append(f"#{i + 1} {tid_short}")
+        else:
+            sampled = scenes
+            if len(scenes) > 9:
+                idxs = sorted({round(i * (len(scenes) - 1) / 8) for i in range(9)})
+                sampled = [scenes[i] for i in idxs]
+            for s in sampled:
+                t0 = float(s.get("timeline_start_s", 0.0))
+                sd = float(s.get("duration_s", 3.0))
+                sample_t = min(max(0.1, dur - 0.15), t0 + sd * 0.68)
+                timestamps.append(round(sample_t, 2))
+                labels.append(str(s.get("template_id") or s.get("id") or "")[:18])
     else:
-        count = min(6, max(2, int(round(dur / 4.5))))
+        count = min(9, max(4, int(round(dur / 4.5)))) if dur >= 8.0 else 3
         for i in range(count):
             t = (i + 0.5) * dur / count
             timestamps.append(round(min(max(0.1, t), max(0.1, dur - 0.1)), 2))
@@ -271,7 +328,16 @@ def review_video(
     build_contact_sheet(vp, grid_path, timestamps, labels)
     grid_jpg = compact_contact_sheet_jpg(grid_path)
     media_audit = audit_manifest_media(manifest)
-    visual_continuity = _measure_scene_lumas(vp, timestamps)
+    all_fe_scenes = bool(
+        manifest and isinstance(manifest.get("scenes"), list) and manifest["scenes"]
+        and all(str(s.get("template_id") or "").startswith("FE_") for s in manifest["scenes"])
+    )
+    luma_ts = (
+        [round(min(max(0.1, dur - 0.15), float(s.get("timeline_start_s", 0.0)) + float(s.get("duration_s", 2.0)) * 0.5), 2)
+         for s in (manifest["scenes"] if (manifest and isinstance(manifest.get("scenes"), list) and len(manifest["scenes"]) >= 2) else [])]
+        or timestamps
+    )
+    visual_continuity = _measure_scene_lumas(vp, luma_ts, border_only=all_fe_scenes)
 
     size_mb = round(vp.stat().st_size / (1024 * 1024), 2) if vp.is_file() else 0.0
     probe_info = {

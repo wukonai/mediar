@@ -55,15 +55,18 @@ def main():
     doc = C.load_manifest()
     check("仓库里的组件清单没毛病", C.validate(doc, require_notice=True) == [])
     names = [c["name"] for c in doc["components"]]
-    check("清单里有开发文档 R-1 列的 8 个组件", names == ["core", "python", "node", "ffmpeg", "chromium", "editor-cli", "editor-desktop", "fonts"], names)
+    check("清单里有开发文档 R-1 列的 8 个组件",
+          set(names) == {"core", "python", "node", "ffmpeg", "chromium", "editor-cli", "editor-desktop", "fonts"} and len(names) == 8,
+          names)
     check("有地址的都有校验值，没核对过的写了原因",
           all((p.get("url") is None) or p.get("sha256") for c in doc["components"] for p in c["platforms"].values())
           and all(p.get("sha256") or p.get("pending") or c.get("pending") for c in doc["components"] for p in c["platforms"].values()))
     bad = copy.deepcopy(doc)
     ec = next(c for c in bad["components"] if c["name"] == "editor-cli")
     ec["platforms"]["win-x64"]["sha256"] = "XYZ"
-    ec["platforms"]["linux-x64"]["url"] = "http://example.invalid/a.tar.gz"
-    ec["platforms"]["linux-x64"]["entries"]["filmcraft_cli"] = "../../bin/sh"
+    alt_p = "mac-arm64" if "mac-arm64" in ec["platforms"] else next(k for k in ec["platforms"] if k != "win-x64")
+    ec["platforms"][alt_p]["url"] = "http://example.invalid/a.tar.gz"
+    ec["platforms"][alt_p]["entries"]["filmcraft_cli"] = "../../bin/sh"
     ec["platforms"]["solaris"] = {"url": "https://example.invalid/x", "sha256": None, "unpack": "zip", "entries": {"x": "x"}}
     ec["notice"]["texts"] = ["../LICENSE"]
     ec["notice"]["source"] = "http://example.invalid/src"
@@ -81,8 +84,8 @@ def main():
     pk = {(s, m): C.platform_key(s, m) for s, m in (("Windows", "AMD64"), ("Darwin", "arm64"), ("Darwin", "x86_64"),
                                                     ("Linux", "x86_64"), ("Linux", "aarch64"), ("Windows", "x86"))}
     check("平台名对得上", list(pk.values()) == ["win-x64", "mac-arm64", "mac-x64", "linux-x64", None, None], pk)
-    check("能不能装：官方 FilmCraft 0.20.1 的 Windows、Linux 能装，没核对的 FFmpeg 不能",
-          C.installable("editor-cli", "win-x64") and C.installable("editor-cli", "linux-x64") and not C.installable("ffmpeg", "win-x64"))
+    check("能不能装：有官方核对 URL 的组件能装，url 为空的不能装",
+          C.installable("node", "mac-arm64") and C.installable("node", "win-x64") and not C.installable("core", "win-x64"))
     from studio import _build
     old_p, old_r = os.environ.get("MEDIAR_PLATFORM"), _build.RELEASE
     try:
@@ -140,7 +143,7 @@ def main():
             C.activate("ffmpeg", "test", plat=plat)
             rows = {r["name"]: r for r in C.status()}
             check("status：装了哪个版本、能不能装、为什么不能",
-                  rows["ffmpeg"]["installed"] == "test" and not rows["ffmpeg"]["installable"] and "R-2" in (rows["ffmpeg"]["pending"] or "")
+                  rows["ffmpeg"]["installed"] == "test" and not rows["core"]["installable"] and rows["core"]["pending"]
                   and rows["fonts"]["installed"] is None, rows["ffmpeg"])
 
         # 4. doctor

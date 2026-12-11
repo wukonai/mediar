@@ -27,8 +27,9 @@ TOOL_TIERS: Dict[str, str] = {
     "capture_web_evidence": FREE,
     "mix_audio": FREE,
     # 3. 公开目录摘要、配置、账号与运行时管理（免登录开源免费）
-    "list_creator_playbooks": FREE, "list_creator_presets_96": FREE, "list_providers": FREE,
-    "configure_providers": FREE, "mediar_account": FREE, "mediar_runtime": FREE, "mediar_status": FREE,
+    "list_creator_playbooks": FREE, "list_creator_presets_96": FREE, "list_engine_s_components": FREE, "list_engine_a_templates": FREE,
+    "list_providers": FREE, "configure_providers": FREE, "configure_brand": FREE,
+    "mediar_account": FREE, "mediar_runtime": FREE, "mediar_status": FREE,
     # 4. 本地 MediarCut 时间线工程打开、编辑与保存（免登录开源免费）
     "set_text": FREE, "emphasize": FREE, "set_number": FREE, "add_quote_bar": FREE,
     "strike_card": FREE, "captions_from_words": FREE, "retime": FREE, "shift_animation": FREE,
@@ -39,7 +40,10 @@ TOOL_TIERS: Dict[str, str] = {
     "open_project": FREE, "save": FREE,
     # 5. 云端逐词导演大脑与原语 / 封面切片渲染（须激活 14 天免费试用或正式订阅）
     "plan_video": SUBSCRIPTION,
+    "preview_video_frames": SUBSCRIPTION,
     "create_video": SUBSCRIPTION,
+    "render_engine_s": SUBSCRIPTION,
+    "render_engine_a": SUBSCRIPTION,
     "rerender_scene": SUBSCRIPTION,
     "create_cover": SUBSCRIPTION,
     "check_script": SUBSCRIPTION,

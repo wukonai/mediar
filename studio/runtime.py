@@ -30,6 +30,24 @@ def get_mediar_home() -> Path:
     return Path(env).expanduser().resolve() if env else (Path.home() / ".mediar")
 
 
+FE_DISABLED_ERROR_CODE = "fe_primitives_disabled"
+FE_DISABLED_MESSAGE = (
+    "[fe_primitives_disabled] FE_12–FE_21 原语通道已临时关闭（质量优化中，完成后重新开放）。"
+    "请改用引擎 A（engine='engine_a'，45 套全模态模板 + render_engine_a）或引擎 S（engine='engine_s'，40 个意图组件 + render_engine_s）。"
+)
+
+
+def fe_primitives_enabled() -> bool:
+    """Open-core client mirror of cloud FE_12-FE_21 feature switch."""
+    return os.environ.get("MEDIAR_ENABLE_FE_PRIMITIVES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_fe_primitives_enabled() -> None:
+    """Guard against invoking disabled FE_12-FE_21 render paths."""
+    if not fe_primitives_enabled():
+        raise ValueError(FE_DISABLED_MESSAGE)
+
+
 def get_runtime_root() -> Optional[Path]:
     env = os.environ.get("MEDIAR_RUNTIME_ROOT")
     if env:

@@ -348,13 +348,14 @@ def inspect_media_file(
     return out
 
 
-def compact_contact_sheet_jpg(png_path: Path, *, max_bytes: int = 450_000) -> Path:
-    """Create a lightweight JPEG version of a large PNG contact sheet (< 450 KB) for safe MCP image transport."""
+def compact_contact_sheet_jpg(png_path: Path, *, max_bytes: int = 520_000) -> Path:
+    """Create a crisp JPEG version of a large PNG contact sheet (< 520 KB) for safe MCP image transport."""
     png_p = Path(png_path)
     if not png_p.is_file():
         return png_p
     jpg_p = png_p.with_suffix(".jpg")
-    for q, max_w in ((4, 1440), (6, 1280), (8, 1080), (14, 960), (22, 720)):
+    jpg_p.unlink(missing_ok=True)
+    for q, max_w in ((3, 1920), (5, 1680), (7, 1440), (10, 1280), (15, 960)):
         r = ffmpeg_compat.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",

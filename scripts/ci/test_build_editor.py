@@ -173,8 +173,15 @@ def main():
         code, out = run_main(["editor", "--platform", "linux-x64", "--src", str(src), "--desktop", str(app), "--out", str(tmp / "o7"), "--no-check"])
         check("④ 不是 macOS 却给目录：拒绝", code == 2 and ".app" in out, out[-300:])
 
-        # ⑤ --manifest-out，装上
+        # ⑤ --manifest-out，装上（先给一份版本不同的底本清单，验证跨版本写入会去掉旧版本的平台并合并同版本多平台）
         mf = tmp / "manifest" / "components.json"
+        mf.parent.mkdir(parents=True, exist_ok=True)
+        seed_doc = json.loads((ROOT / "packaging" / "components.json").read_text(encoding="utf-8"))
+        for _c in seed_doc["components"]:
+            if _c["name"] in ("editor-cli", "editor-desktop"):
+                _c["version"] = "0.20.1"
+                _c["platforms"] = {"mac-arm64": {"url": None, "sha256": None, "size": None, "unpack": "tar.gz", "root": "", "entries": {"x": "x"}, "pending": "old"}}
+        mf.write_text(json.dumps(seed_doc, ensure_ascii=False), encoding="utf-8")
         run_main(["editor", "--platform", "win-x64", "--src", str(src), "--cli", str(exe), "--out", str(tmp / "o8"), "--manifest-out", str(mf), "--no-check"])
         code, out = run_main(["editor", "--platform", "linux-x64", "--src", str(src), "--cli", str(cli), "--desktop", str(desk), "--out", str(tmp / "o8"),
                               "--manifest-out", str(mf), "--no-check", "--base-url", "https://download.example.invalid/editor/"])

@@ -185,9 +185,14 @@ def align_to_words(text: str, words: Iterable[Dict[str, Any]], *, min_coverage: 
     final: CharTimes = [(float(p[0]), float(p[1])) for p in times]  # type: ignore[index]
     last_content = 0.0
     for idx in range(n - 1, -1, -1):
-        if not text[idx].isspace():
+        if not text[idx].isspace() and not is_punct(text[idx]):
             last_content = final[idx][1]
             break
+    if last_content <= 0.0:
+        for idx in range(n - 1, -1, -1):
+            if not text[idx].isspace():
+                last_content = final[idx][1]
+                break
     return {"times": final, "coverage": round(coverage, 4), "speech_end_s": last_content}
 
 

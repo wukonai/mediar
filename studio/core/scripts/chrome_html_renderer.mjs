@@ -69,7 +69,63 @@ function fixH264(args) {
   return kept;
 }
 
+async function findPlaywrightHeadlessShell() {
+  const roots = [
+    path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
+    path.join(os.homedir(), ".cache", "ms-playwright"),
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+  ].filter(Boolean);
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = await fs.readdir(root);
+    } catch {
+      continue;
+    }
+    const dirs = entries
+      .filter((d) => d.startsWith("chromium_headless_shell-"))
+      .sort()
+      .reverse();
+    for (const d of dirs) {
+      const base = path.join(root, d);
+      const subCands = [
+        path.join(base, "chrome-headless-shell-mac-arm64", "chrome-headless-shell"),
+        path.join(base, "chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+        path.join(base, "chrome-linux", "headless_shell"),
+        path.join(base, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+        path.join(base, "chrome-win", "headless_shell.exe"),
+      ];
+      for (const p of subCands) {
+        try {
+          await fs.access(p);
+          return p;
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+  return null;
+}
+
 async function resolveChromeBinary() {
+  // Explicit user/env override always wins first
+  for (const explicit of [process.env.MEDIAR_CHROME_BIN, process.env.CHROME_BIN].filter(Boolean)) {
+    if (path.isAbsolute(explicit)) {
+      try {
+        await fs.access(explicit);
+        return explicit;
+      } catch {
+        // continue
+      }
+    } else {
+      return explicit;
+    }
+  }
+  // On macOS, prefer lightweight chrome-headless-shell over full Google Chrome (avoids Metal CDP hangs)
+  const pwShell = await findPlaywrightHeadlessShell();
+  if (pwShell) return pwShell;
+
   for (const cand of CHROME_CANDIDATES) {
     if (path.isAbsolute(cand)) {
       try {
@@ -85,6 +141,8 @@ async function resolveChromeBinary() {
   throw new Error("未检测到 Google Chrome 或 Chromium，请设置环境变量 CHROME_BIN");
 }
 
+const CDP_TIMEOUT_MS = Math.max(5000, Number(process.env.MEDIAR_CDP_TIMEOUT_MS || 45000));
+
 class CDPConnection {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
@@ -94,10 +152,18 @@ class CDPConnection {
       this.ws.addEventListener("open", () => resolve());
       this.ws.addEventListener("error", (err) => reject(err));
     });
+    this.ws.addEventListener("close", () => {
+      for (const [, item] of this.pending) {
+        clearTimeout(item.timer);
+        item.reject(new Error("CDP WebSocket closed unexpectedly"));
+      }
+      this.pending.clear();
+    });
     this.ws.addEventListener("message", (ev) => {
       const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
         this.pending.delete(msg.id);
         if (msg.error) {
           reject(new Error(`CDP Error (${msg.error.code}): ${msg.error.message}`));
@@ -108,12 +174,18 @@ class CDPConnection {
     });
   }
 
-  async send(method, params = {}, sessionId = undefined) {
+  async send(method, params = {}, sessionId = undefined, timeoutMs = CDP_TIMEOUT_MS) {
     await this.ready;
     const id = this.nextId++;
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP timeout (${timeoutMs}ms) waiting for ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify(payload));
     });
   }
@@ -128,16 +200,22 @@ class CDPConnection {
 }
 
 async function launchHeadlessChrome(chromeBin, userDataDir) {
-  const gpuArgs = process.platform === "darwin" ? ["--use-angle=metal"] : [];
+  const isHeadlessShell = /headless[_-]shell/i.test(path.basename(chromeBin));
+  const useMetal = process.platform === "darwin" && process.env.MEDIAR_CHROME_USE_METAL === "1" && !isHeadlessShell;
+  const gpuArgs = useMetal
+    ? ["--use-angle=metal"]
+    : ["--disable-gpu", "--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-unsafe-swiftshader"];
   const args = [
-    "--headless=new",
+    ...(isHeadlessShell ? [] : ["--headless=new"]),
     "--remote-debugging-port=0",
     `--user-data-dir=${userDataDir}`,
+    "--no-sandbox",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
     "--disable-sync",
     "--disable-gpu-sandbox",
+    "--disable-dev-shm-usage",
     "--hide-scrollbars",
     "--mute-audio",
     "--force-color-profile=srgb",
@@ -279,8 +357,13 @@ class WarmStageSession {
             if (window.__mediarPreload) await window.__mediarPreload(${specJson});
             window.__mediarConfigure(${specJson});
             window.__mediarRenderAt(${seekSec}, ${Number(spec.duration_s || 3.0)});
+            const imgs = Array.from(document.images || []);
+            await Promise.all(imgs.map(img => img.complete ? (img.decode ? img.decode().catch(() => {}) : Promise.resolve()) : new Promise(r => { img.onload = () => (img.decode ? img.decode().catch(() => {}).finally(r) : r()); img.onerror = r; })));
             void document.body.offsetHeight;
-            await new Promise(r => setTimeout(r, 0));
+            await Promise.race([
+              new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+              new Promise(r => setTimeout(r, 24)),
+            ]);
             return true;
           })()
         `,
@@ -354,16 +437,66 @@ class WarmStageSession {
     return out;
   }
 
-  async renderTemplateClip(job) {
+  // 逐帧排版自检（不截图、不需要 ffmpeg）：采样 __mediarQA() 写到 qaPath
+  async renderTemplateLayout(job) {
+    await this.ensureShell(job.stageShell);
+    const spec = job.templateSpec;
+    const width = Number(job.width || (spec.ratio === "16x9" ? 1920 : 1080));
+    const height = Number(job.height || (spec.ratio === "16x9" ? 1080 : 1920));
+    const fps = Math.max(1, Number(job.fps || 15));
+    const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
+    const totalFrames = Number(job.frames || Math.max(1, Math.round(durationS * fps)));
+    const qaEvery = Math.max(1, Number(job.qaEvery || 1));
+    await this.setViewport(width, height, 1, Boolean(job.omitBackground ?? spec.omit_background));
+    const specJson = JSON.stringify(spec);
+    await this.cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        expression: `
+          (async () => {
+            if (window.__mediarPreload) await window.__mediarPreload(${specJson});
+            window.__mediarConfigure(${specJson});
+            return true;
+          })()
+        `,
+      },
+      this.sessionId
+    );
+    const qaHits = [];
+    for (let f = 0; f < totalFrames; f += qaEvery) {
+      const tSec = f / fps;
+      const r = await this.cdp.send(
+        "Runtime.evaluate",
+        {
+          returnByValue: true,
+          expression: `(() => { window.__mediarRenderAt(${tSec.toFixed(5)}, ${durationS}); return window.__mediarQA ? window.__mediarQA() : []; })()`,
+        },
+        this.sessionId
+      );
+      const hits = r?.result?.value;
+      if (Array.isArray(hits) && hits.length) {
+        for (const h of hits) qaHits.push({ t: Number(tSec.toFixed(3)), ...h });
+      }
+    }
+    const out = path.resolve(job.qaPath);
+    await fs.mkdir(path.dirname(out), { recursive: true });
+    await fs.writeFile(out, JSON.stringify({ frames: totalFrames, hits: qaHits }, null, 2), "utf-8");
+    return out;
+  }
+
+  async renderTemplateClip(job, range = null) {
     await this.ensureShell(job.stageShell);
     const spec = job.templateSpec;
     const width = Number(job.width || (spec.ratio === "16x9" ? 1920 : 1080));
     const height = Number(job.height || (spec.ratio === "16x9" ? 1080 : 1920));
     const fps = Math.max(1, Number(job.fps || 30));
     const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
-    const totalFrames = Math.max(1, Math.round(durationS * fps));
+    const totalFrames = Number(job.frames || Math.max(1, Math.round(durationS * fps)));
+    const startFrame = range ? Math.max(0, Number(range.startFrame || 0)) : 0;
+    const endFrame = range ? Math.min(totalFrames, Number(range.endFrame || totalFrames)) : totalFrames;
     const omitBackground = Boolean(job.omitBackground ?? spec.omit_background);
-    const outVideo = path.resolve(job.outVideo || job.outPath);
+    const outVideo = path.resolve((range && range.outVideo) || job.outVideo || job.outPath);
     await fs.mkdir(path.dirname(outVideo), { recursive: true });
 
     const hasBg = Boolean(job.bgVideo);
@@ -454,7 +587,9 @@ class WarmStageSession {
     );
 
     const qaFrame = Math.min(totalFrames - 1, Math.round(totalFrames * 0.72));
-    for (let f = 0; f < totalFrames; f++) {
+    const qaEvery = job.qaEvery ? Math.max(1, Number(job.qaEvery)) : 0;
+    const qaHits = [];
+    for (let f = startFrame; f < endFrame; f++) {
       const tSec = f / fps;
       const frameRes = await this.cdp.send(
         "Runtime.evaluate",
@@ -473,9 +608,19 @@ class WarmStageSession {
       if (frameRes && frameRes.exceptionDetails) {
         const ex = frameRes.exceptionDetails;
         ff.stdin.end();
-        throw new Error(`Template render error (${spec.template_id} @ ${tSec.toFixed(2)}s): ${(ex.exception && ex.exception.description) || ex.text || "JS exception"}`);
+        throw new Error(`Template render error (${spec.template_id || spec.component} @ ${tSec.toFixed(2)}s): ${(ex.exception && ex.exception.description) || ex.text || "JS exception"}`);
       }
-      if (job.qaPath && f === qaFrame) {
+      if (job.qaPath && qaEvery > 0 && f % qaEvery === 0) {
+        const qaRes = await this.cdp.send(
+          "Runtime.evaluate",
+          { returnByValue: true, expression: "window.__mediarQA ? window.__mediarQA() : []" },
+          this.sessionId
+        );
+        const hits = qaRes?.result?.value;
+        if (Array.isArray(hits) && hits.length) {
+          for (const h of hits) qaHits.push({ t: Number(tSec.toFixed(3)), ...h });
+        }
+      } else if (job.qaPath && !qaEvery && f === qaFrame) {
         const qaRes = await this.cdp.send(
           "Runtime.evaluate",
           { returnByValue: true, expression: "window.__mediarLayoutCheck ? window.__mediarLayoutCheck() : {issues:[]}" },
@@ -506,6 +651,11 @@ class WarmStageSession {
     }
     ff.stdin.end();
     await ffDone;
+    if (job.qaPath && qaEvery > 0) {
+      const qaOut = path.resolve(job.qaPath);
+      await fs.mkdir(path.dirname(qaOut), { recursive: true });
+      await fs.writeFile(qaOut, JSON.stringify({ frames: endFrame - startFrame, hits: qaHits }, null, 2), "utf-8");
+    }
     return outVideo;
   }
 
@@ -516,6 +666,82 @@ class WarmStageSession {
       this.sessionId = null;
       this.loadedShellPath = null;
     }
+  }
+}
+
+async function renderWebShotJob(cdp, job) {
+  const width = Number(job.width || 1280);
+  const maxHeight = Number(job.maxHeight || 2400);
+  const waitMs = Math.max(0, Math.round(Number(job.waitS ?? 2.0) * 1000));
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  try {
+    await cdp.send("Page.enable", {}, sessionId);
+    await cdp.send("Runtime.enable", {}, sessionId);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: Math.min(900, maxHeight), deviceScaleFactor: Number(job.deviceScaleFactor || 1), mobile: false }, sessionId);
+    let navErr = null;
+    const nav = await cdp.send("Page.navigate", { url: job.url }, sessionId);
+    if (nav && nav.errorText) navErr = nav.errorText;
+    if (navErr) throw new Error(`网页打开失败 (${job.url}): ${navErr}`);
+    await cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        expression: `
+          (async () => {
+            for (let i = 0; i < 80; i++) {
+              if (document.readyState === "complete") break;
+              await new Promise(r => setTimeout(r, 150));
+            }
+            if (document.fonts && document.fonts.ready) await document.fonts.ready;
+            await new Promise(r => setTimeout(r, ${waitMs}));
+            return { title: document.title || "", textLen: (document.body?.innerText || "").trim().length };
+          })()
+        `,
+      },
+      sessionId
+    );
+    const hideList = Array.isArray(job.hide) ? job.hide : [];
+    if (hideList.length) {
+      await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `${JSON.stringify(hideList)}.forEach(sel => { try { document.querySelectorAll(sel).forEach(e => e.style.display = "none"); } catch {} })`,
+        },
+        sessionId
+      );
+    }
+    let clip = { x: 0, y: 0, width, height: maxHeight, scale: 1 };
+    const geom = await cdp.send(
+      "Runtime.evaluate",
+      {
+        returnByValue: true,
+        expression: `(() => {
+          const sel = ${JSON.stringify(job.selector || "")};
+          if (sel) {
+            const el = document.querySelector(sel);
+            if (el) {
+              const r = el.getBoundingClientRect();
+              return { x: Math.max(0, Math.floor(r.left + window.scrollX)), y: Math.max(0, Math.floor(r.top + window.scrollY)), w: Math.min(${width}, Math.ceil(r.width)), h: Math.min(${maxHeight}, Math.ceil(r.height)) };
+            }
+          }
+          const sh = Math.max(document.documentElement.scrollHeight || 0, document.body?.scrollHeight || 0, 900);
+          return { x: 0, y: 0, w: ${width}, h: Math.min(${maxHeight}, sh) };
+        })()`,
+      },
+      sessionId
+    );
+    const g = geom?.result?.value || { x: 0, y: 0, w: width, h: Math.min(1400, maxHeight) };
+    const shotH = Math.max(200, Math.min(maxHeight, Number(g.h || 1200)));
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: shotH, deviceScaleFactor: Number(job.deviceScaleFactor || 1), mobile: false }, sessionId);
+    clip = { x: g.x || 0, y: g.y || 0, width: Math.max(200, g.w || width), height: shotH, scale: 1 };
+    const { data } = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip }, sessionId);
+    const outPath = path.resolve(job.outPng || job.outPath);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.writeFile(outPath, Buffer.from(data, "base64"));
+    return outPath;
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
   }
 }
 
@@ -649,21 +875,82 @@ async function main() {
         const myIdx = idx++;
         if (myIdx >= jobList.length) break;
         const job = jobList[myIdx];
-        try {
-          if (job.templateSpec) {
-            if (job.mode === "clip") {
-              await warm.renderTemplateClip(job);
-            } else if (job.mode === "motion") {
-              await warm.renderTemplateMotion(job);
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            if (job.templateSpec) {
+              if (job.mode === "clip") {
+                const spec = job.templateSpec;
+                const fps = Math.max(1, Number(job.fps || 30));
+                const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
+                const totalFrames = Math.max(1, Math.round(durationS * fps));
+                const omitBg = Boolean(job.omitBackground ?? spec.omit_background);
+                const outVideo = path.resolve(job.outVideo || job.outPath);
+                const canParallelChunk =
+                  !job.bgVideo &&
+                  !job.qaEvery &&
+                  !omitBg &&
+                  !(typeof spec.canvas_alpha === "number" && spec.canvas_alpha < 1) &&
+                  !outVideo.toLowerCase().endsWith(".mov") &&
+                  totalFrames >= 180 &&
+                  jobList.length <= 2;
+                const chunkK = canParallelChunk ? Math.min(Math.max(2, args.concurrency), 6, Math.floor(totalFrames / 90)) : 1;
+                if (chunkK >= 2) {
+                  const chunkDir = await fs.mkdtemp(path.join(path.dirname(outVideo), ".mediar_chunks_"));
+                  try {
+                    const step = Math.ceil(totalFrames / chunkK);
+                    const chunkPaths = [];
+                    const tasks = [];
+                    for (let c = 0; c < chunkK; c++) {
+                      const sF = c * step;
+                      const eF = Math.min(totalFrames, (c + 1) * step);
+                      if (sF >= eF) break;
+                      const cOut = path.join(chunkDir, `chunk_${String(c).padStart(2, "0")}.mp4`);
+                      chunkPaths.push(cOut);
+                      tasks.push((async () => {
+                        const subWarm = new WarmStageSession(cdp);
+                        try {
+                          await subWarm.renderTemplateClip(job, { startFrame: sF, endFrame: eF, outVideo: cOut });
+                        } finally {
+                          await subWarm.close();
+                        }
+                      })());
+                    }
+                    await Promise.all(tasks);
+                    const listPath = path.join(chunkDir, "concat.txt");
+                    await fs.writeFile(listPath, chunkPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n") + "\n", "utf-8");
+                    await new Promise((res, rej) => {
+                      const ffC = spawn(FFMPEG_BIN, ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", outVideo], { stdio: ["ignore", "inherit", "inherit"] });
+                      ffC.on("close", (code) => (code === 0 ? res() : rej(new Error(`ffmpeg concat exited ${code}`))));
+                    });
+                  } finally {
+                    await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+                  }
+                } else {
+                  await warm.renderTemplateClip(job);
+                }
+              } else if (job.mode === "motion") {
+                await warm.renderTemplateMotion(job);
+              } else if (job.mode === "layout") {
+                await warm.renderTemplateLayout(job);
+              } else {
+                await warm.renderTemplateStill(job);
+              }
+            } else if (job.mode === "shot" && job.url) {
+              await renderWebShotJob(cdp, job);
             } else {
-              await warm.renderTemplateStill(job);
+              await renderLegacyHtmlJob(cdp, job, tmpProfile);
             }
-          } else {
-            await renderLegacyHtmlJob(cdp, job, tmpProfile);
+            lastErr = null;
+            completed++;
+            break;
+          } catch (err) {
+            lastErr = err;
+            await warm.close().catch(() => {});
           }
-          completed++;
-        } catch (err) {
-          errors.push({ id: job.id || myIdx, error: err.message });
+        }
+        if (lastErr) {
+          errors.push({ id: job.id || myIdx, error: lastErr.message });
         }
       }
     } finally {
