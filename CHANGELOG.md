@@ -8,6 +8,7 @@
 
 - 开源仓 `LICENSE` 的版权行补全为 `Copyright (c) 2026 mediar contributors`。
 - 贾维斯接入包 `@mediar/urjarvis-mediar` 的版本号改为跟随发行版本（0.5.0），不再单独停在 0.1.0。
+- 出片后能在 mediarcut 里预览生成的工程：`render_engine_a` / `render_engine_s` / `create_video` 新增 `open_in_editor` 参数并在结果里给出 `editor_project`；桌面版启动时直接带上工程路径，不再先打开演示工程；`--studio-only` 会话下 `open_project` 可用（第一次调用时起桌面版）。
 
 ## [0.5.0] - 2026-12-10
 

@@ -425,15 +425,118 @@ def main():
         round7_tests(logs)
         open_project_dir_test(logs)
         workspace_tests(logs)
+        editor_preview_tests(logs)
         print("技能层离线测试全部通过：改字、改数字（59 个关键帧，整条撤回）、标重点、加金句条、按技能撤销 / 重做、"
               "改片后自动质检（数字对不上、数字停不到目标值、压到字幕带）、数字卡 land 滚到位、换成「不是 A，是 B」卡、逐字时间建原生字幕轨、MCP 协议（含图片）；"
               "桌面版模式（不替人存盘、人改过以后不按技能撤销、editor_context、有没存的改动时不打开别的工程）；引擎历史满 200 步以后的计步和撤不回的技能；"
               "改字时保留重点色；批量换字的样式映射、挪边时动画整段跟着走、带小数和前缀的数字卡；"
               "引擎有撤销分组时一个技能就是一步、做到一半失败整组取消；中文层的字体（默认 Inter 按角色报、一步统一成 Noto Sans CJK SC：全是汉字整层写、混着数字的只写汉字段、滚动的字不动，改字和取消重点后补回，撤销、新建层直接写；桌面版的默认字体提示和修改，无头时拒绝；字幕轨的字体也报、也能一步改）；主动建议（念到的数字没上屏、「不是 A，是 B」、太久没有新东西，只看不改，apply 能直接调；金句条候选不要报身份）；节奏按时段分条；删舞台卡报出配套的底板和来源行、质检报空底板；"
               "目录卡 / 宫格（每项的时间按口播认、认不出的按顺序排，素片上垫卡底，放不下、挨太近、顺序反了都拒绝，整张换掉、撤销）；来源行（新卡新建、已有的只改字）；实拍上的眉标和新闻条（垫上下压暗，压暗不算卡片底板）；第七轮：技能编号固定、dry_run 报撤销要占几步会挤掉谁、往同一段补眉标、占位字、认出一项项念的列举、目录卡延到这组话说完；"
-              "工作区（不给 out_dir / out_path 时放进 MEDIAR_WORKSPACE 的新目录，缺必填参数报人话）")
+              "工作区（不给 out_dir / out_path 时放进 MEDIAR_WORKSPACE 的新目录，缺必填参数报人话）；"
+              "出片后在 mediarcut 里预览生成的 .fcproj（起桌面版时带着工程路径、studio-only 会话 open_project 不再报内部错误、两个引擎出片后自动打开）")
     finally:
         shutil.rmtree(logs, ignore_errors=True)
+
+
+def editor_preview_tests(logs):
+    """出片后在 mediarcut 里预览生成的 .fcproj：桌面版起来时带着工程路径（不再露出演示工程），
+    --studio-only 会话（mediar mcp 的默认）open_project 不再是内部错误，render_engine_a / render_engine_s / create_video 出片后自动打开"""
+    import socket
+    import types
+
+    tmp = Path(tempfile.mkdtemp(prefix="editor_preview_"))
+    try:
+        p16, p9 = tmp / "final_16x9.fcproj", tmp / "final_9x16.fcproj"
+        p16.write_text("{}", "utf-8")
+        p9.write_text("{}", "utf-8")
+
+        # 1. launch_app 把工程路径放进桌面版的命令行（桌面版只认命令行参数 [project.fcproj]，没有就开演示工程）
+        seen = {}
+
+        class FakeProc:
+            returncode = None
+
+            def poll(self):
+                return None
+
+        real_popen, real_conn = mediar_mcp.subprocess.Popen, socket.create_connection
+        mediar_mcp.subprocess.Popen = lambda argv, **kw: (seen.update(argv=list(argv)), FakeProc())[1]
+        socket.create_connection = lambda *a, **kw: types.SimpleNamespace(close=lambda: None)
+        try:
+            _, proc = mediar_mcp.launch_app("/fake/mediarcut", str(tmp / "applog"), wait_s=5, project=str(p16))
+            assert seen["argv"][0] == "/fake/mediarcut" and seen["argv"][1] == "--control" and seen["argv"][-1] == mediar_mcp.norm(str(p16)), seen
+            mediar_mcp.launch_app("/fake/mediarcut", str(tmp / "applog"), wait_s=5)
+            assert len(seen["argv"]) == 3, ("没给工程就只带 --control", seen)
+        finally:
+            mediar_mcp.subprocess.Popen, socket.create_connection = real_popen, real_conn
+
+        # 2. --studio-only 会话：open_project 把会话升级成桌面版模式，起桌面版时直接带这个工程
+        launched, fakes = [], []
+        real_launch, real_app, real_fc = mediar_mcp.launch_app, mediar_mcp.default_app, mediar_mcp.FilmCraft
+        mediar_mcp.launch_app = lambda app, log_dir, wait_s=120, project=None: (launched.append((app, project)), ("127.0.0.1:1", FakeProc()))[1]
+        mediar_mcp.default_app = lambda: "/fake/mediarcut"
+        mediar_mcp.FilmCraft = lambda log_dir, args, log_name=None: (fakes.append(args), FakeFC())[1]
+        try:
+            k = mediar_mcp.Skills(None, logs)
+            k._editor_present = lambda name: True
+            assert k._studio_only and not k.bridge
+            try:
+                k.open_project(str(tmp / "不存在.fcproj"))
+                raise AssertionError("起桌面版之前要核对工程文件在不在（桌面版拿到不存在的路径会悄悄开演示工程）")
+            except mediar_mcp.SkillError as e:
+                assert "找不到工程文件" in str(e) and not launched, (e, launched)
+            r = k.open_project(str(p16))
+            assert r["opened"] == mediar_mcp.norm(str(p16)) and k.bridge, r
+            assert launched == [("/fake/mediarcut", mediar_mcp.norm(str(p16)))], launched
+            assert fakes == [["--bridge", "127.0.0.1:1"]] and k.fc._real.opened == [mediar_mcp.norm(str(p16))], (fakes, k.fc._real.opened)
+            # 已经起了桌面版：再开别的工程走控制通道，不再起第二个桌面版
+            k.open_project(str(p9))
+            assert len(launched) == 1 and k.fc._real.opened[-1] == mediar_mcp.norm(str(p9)), (launched, k.fc._real.opened)
+
+            # 3. 出片后预览：studio-only 默认不弹窗，只给 editor_project 和怎么开；open_in_editor=true 起桌面版打开
+            k2 = mediar_mcp.Skills(None, logs)
+            k2._editor_present = lambda name: True
+            res = k2._preview_in_editor({"fcproj": {"9x16": str(p9), "16x9": str(p16)}})
+            assert res["editor_project"] == str(p16) and res["opened_in_editor"] is False and "open_project" in res["editor_hint"] and len(launched) == 1, res
+            res = k2._preview_in_editor({"fcprojs": {"9x16": str(p9)}}, open_in_editor=True)
+            assert res["opened_in_editor"] is True and res["editor_project"] == str(p9) and len(launched) == 2 and launched[-1][1] == mediar_mcp.norm(str(p9)), (res, launched)
+            res = k2._preview_in_editor({"fcproj": {}}, open_in_editor=True)
+            assert res["opened_in_editor"] is False and ".fcproj" in res["open_editor_note"], res
+            res = k2._preview_in_editor({"fcproj": {}})
+            assert "opened_in_editor" not in res and "editor_project" not in res, ("没要求打开也没有工程：不加字段", res)
+            # 编辑器桌面版没装：报 [editor_missing]，写进 open_editor_note，不影响出片结果
+            k3 = mediar_mcp.Skills(None, logs)
+            k3._editor_present = lambda name: name != "editor-desktop"
+            res = k3._preview_in_editor({"fcproj": str(p16)}, open_in_editor=True)
+            assert res["opened_in_editor"] is False and "[editor_missing]" in res["open_editor_note"], res
+
+            # 4. 已经连着桌面版（--launch / --bridge）：出片后自动打开，open_in_editor=false 才不开
+            b = mediar_mcp.Skills(None, logs, bridge="127.0.0.1:1", fc=FakeFC())
+            res = b._preview_in_editor({"fcproj": {"16x9": str(p16), "9x16": str(p9)}})
+            assert res["opened_in_editor"] is True and b.fc.opened[-1] == mediar_mcp.norm(str(p16)), (res, b.fc.opened)
+            res = b._preview_in_editor({"fcproj": str(p9)}, open_in_editor=False)
+            assert res["opened_in_editor"] is False and b.fc.opened[-1] == mediar_mcp.norm(str(p16)), res
+
+            # 5. 两个引擎的 MCP 工具出片后走同一条路（假引擎，只看 fcproj 字段的两种叫法）
+            import studio.engines.engine_a as ea
+            import studio.engines.engine_s as es
+            real_a, real_s = ea.render_engine_a, es.render_engine_s
+            ea.render_engine_a = lambda *a, **kw: {"ok": True, "fcproj": {"16x9": str(p16), "9x16": str(p9)}, "review_grids": {}}
+            es.render_engine_s = lambda *a, **kw: {"ok": True, "fcprojs": {"9x16": str(p9)}, "review_grids": {}}
+            try:
+                ra = b.render_engine_a(str(tmp))
+                rs = b.render_engine_s(str(tmp), open_in_editor=True)
+                assert ra["opened_in_editor"] is True and ra["editor_project"] == str(p16), ra
+                assert rs["opened_in_editor"] is True and rs["editor_project"] == str(p9) and b.fc.opened[-1] == mediar_mcp.norm(str(p9)), rs
+                tools = {t[0]: t[2] for t in mediar_mcp.TOOLS}
+                for name in ("render_engine_a", "render_engine_s", "create_video"):
+                    assert "open_in_editor" in tools[name]["properties"], name
+            finally:
+                ea.render_engine_a, es.render_engine_s = real_a, real_s
+        finally:
+            mediar_mcp.launch_app, mediar_mcp.default_app, mediar_mcp.FilmCraft = real_launch, real_app, real_fc
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def workspace_tests(logs):

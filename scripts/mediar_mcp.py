@@ -229,9 +229,10 @@ def _provider_errors(what):
                          " 下一步：把原因告诉创作者（常见是 key 不对或额度用完），请他检查 provider 配置（list_providers 看现在用的是哪个）") from e
 
 
-def launch_app(app, log_dir, wait_s=120):
+def launch_app(app, log_dir, wait_s=120, project=None):
     """起桌面版：随机端口 + 随机令牌（令牌只放进本进程环境，filmcraft-cli --bridge 从环境里读，不落盘）。
-    桌面版和本进程脱开：harness 重启或关掉 mediar-mcp 时，人的编辑器和没存的改动都还在"""
+    桌面版和本进程脱开：harness 重启或关掉 mediar-mcp 时，人的编辑器和没存的改动都还在。
+    project 是要看的 .fcproj：作为命令行参数交给桌面版，它直接打开这个工程；不给时桌面版按「启动时」设置，默认是演示工程。"""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -240,14 +241,15 @@ def launch_app(app, log_dir, wait_s=120):
     os.makedirs(log_dir, exist_ok=True)
     out = open(os.path.join(log_dir, "filmcraft_app.log"), "ab")
     kw = {"env": dict(os.environ), "stdout": out, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
+    argv = [app, "--control", str(port)] + ([norm(project)] if project else [])
     if os.name == "nt":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP
         try:   # 跳出 harness 的作业对象（有的 harness 关进程树时会连带关掉子进程）；不允许跳出时退回普通方式
-            proc = subprocess.Popen([app, "--control", str(port)], creationflags=flags | 0x01000000, **kw)
+            proc = subprocess.Popen(argv, creationflags=flags | 0x01000000, **kw)
         except OSError:
-            proc = subprocess.Popen([app, "--control", str(port)], creationflags=flags, **kw)
+            proc = subprocess.Popen(argv, creationflags=flags, **kw)
     else:
-        proc = subprocess.Popen([app, "--control", str(port)], start_new_session=True, **kw)
+        proc = subprocess.Popen(argv, start_new_session=True, **kw)
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < wait_s:
         if proc.poll() is not None:
@@ -305,20 +307,41 @@ class Skills:
         # mediar 的 FilmCraft（editor/patches/0002）有撤销分组：一个技能在引擎里就是一步，人在历史面板里看到技能名，
         # 按一下 Ctrl+Z 撤回整个技能；官方版没有这条命令，退回按步数撤。None = 还没试过
 
+        # 只有 --studio-only（没给工程、没连桌面版、也没注入引擎）时，第一次 open_project / 出片后预览才把会话升级成桌面版模式
+        self._studio_only = fc is None and not (project or bridge or launch)
+        self._bridge_addr, self._launch_app_arg = bridge, launch
+        self._launch_project = None   # 第一次起桌面版时直接让它打开的工程（不先露出演示工程）
+
         def connect():
             if not self.bridge:
                 self._require_editor(["editor-cli"])
                 return FilmCraft(self.log_dir, ["--project", self.project], log_name="mediar_engine_calls.jsonl")
-            addr = bridge
+            addr, launch_arg = self._bridge_addr, self._launch_app_arg
             if not addr:
-                self._require_editor(["editor-cli", "editor-desktop"] if launch == "auto" else ["editor-cli"])
-                addr, self.app_proc = launch_app(default_app() if launch == "auto" else launch, self.log_dir)
+                self._require_editor(["editor-cli", "editor-desktop"] if launch_arg == "auto" else ["editor-cli"])
+                addr, self.app_proc = launch_app(default_app() if launch_arg == "auto" else launch_arg, self.log_dir,
+                                                 project=self.project or self._launch_project)
             real = FilmCraft(self.log_dir, ["--bridge", addr], log_name="mediar_engine_calls.jsonl")
             if self.project:
                 self._open_in_app(real, self.project)
             return real
+        self._connect_editor = connect
         self.fc = fc if fc is not None else LazyFilmCraft(connect)
         self._groups = None
+
+    def _upgrade_to_desktop(self):
+        """--studio-only 会话（没有工程、没连编辑器）第一次要在 mediarcut 里看工程时升级成桌面版模式：
+        之后 open_project / 改片工具都经桌面版的控制通道。升不了（编辑器没装）报 [editor_missing]；
+        带 --project 的无头会话、已经连着桌面版的会话不动。返回是不是桌面版模式。"""
+        if self.bridge:
+            return True
+        if not self._studio_only:
+            return False
+        self._require_editor(["editor-cli", "editor-desktop"])
+        self.bridge, self._launch_app_arg = True, "auto"
+        self.save_to = None
+        self.fc = LazyFilmCraft(self._connect_editor)
+        return True
 
     def _editor_present(self, name):
         if name == "editor-cli":
@@ -4397,6 +4420,12 @@ class Skills:
             raise SkillError(f"「{path}」不是工程文件（要给 .fcproj 文件的路径）。" + (
                 f"现在已经打开的工程是 {cur}：直接用 timeline_overview 看时间线、改它就行，不用 open_project" if cur else
                 "现在没有打开的工程：问用户要 .fcproj 文件的路径"))
+        will_launch = self.app_proc is None and not self._bridge_addr and (self._studio_only or bool(self.bridge and self._launch_app_arg))
+        if will_launch and not os.path.isfile(path):   # 桌面版拿到不存在的路径会悄悄退回演示工程，起它之前先核对
+            raise SkillError(f"找不到工程文件「{path}」。 下一步：核对路径（出片结果里的 editor_project / fcproj 字段就是它）；工程是出片时一起生成的，被移走或删了要重新出片")
+        self._upgrade_to_desktop()
+        if will_launch:
+            self._launch_project = norm(path)   # 第一次起桌面版：直接带着这个工程起，不先露出演示工程
         r = self._open_in_app(self.fc, path)
         self.project = norm(path)
         if not self.bridge:
@@ -4485,17 +4514,39 @@ class Skills:
             res.setdefault(key, str(path))
         return res
 
-    def create_video(self, spec=None, out_dir=None, concurrency=3, open_in_editor=False, return_image=True, spec_path=None):
+    def _preview_in_editor(self, res, open_in_editor=None):
+        """出片后让创作者在 mediarcut 里预览生成的 .fcproj（create_video / render_engine_a / render_engine_s 共用）。
+        open_in_editor：True 一定打开（没连编辑器就起桌面版）；False 不打开；None（默认）已经连着桌面版时才自动打开。
+        结果里写 editor_project（要打开的那一份：多个画幅取 16x9，只有竖版就取 9x16）和 opened_in_editor；
+        没打开时 editor_hint 说清楚怎么开，打不开的原因写进 open_editor_note。"""
+        raw = res.get("fcprojs") or res.get("fcproj")
+        found = {"main": raw} if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        found = {k: v for k, v in found.items() if v}
+        pick = found.get("16x9") or found.get("main") or next(iter(found.values()), None)
+        if not pick:
+            if open_in_editor:
+                res["opened_in_editor"] = False
+                res["open_editor_note"] = "这次出片没有生成 .fcproj 工程（编辑器命令行没装或导出出错了），没有可以在 mediarcut 里预览的工程"
+            return res
+        res["editor_project"] = pick
+        want = self.bridge if open_in_editor is None else bool(open_in_editor)
+        if not want:
+            res["opened_in_editor"] = False
+            res["editor_hint"] = f"要在 mediarcut 里预览：调 open_project(path=\"{pick}\")，或者下次出片带 open_in_editor=true"
+            return res
+        try:
+            self.open_project(pick)
+            res["opened_in_editor"] = True
+        except Exception as exc:
+            res["opened_in_editor"] = False
+            res["open_editor_note"] = str(exc)
+        return res
+
+    def create_video(self, spec=None, out_dir=None, concurrency=3, open_in_editor=None, return_image=True, spec_path=None):
         spec_obj = studio_coerce_spec(spec, spec_path)
         od = self._out_dir(out_dir, "videos", spec_obj.get("title", ""))
         res = self._where(studio_create_video(spec_obj, od, concurrency=int(concurrency or 3)), od)
-        if open_in_editor and res.get("fcproj") and self.bridge:
-            try:
-                self.open_project(res["fcproj"])
-                res["opened_in_editor"] = True
-            except Exception as exc:
-                res["opened_in_editor"] = False
-                res["open_editor_note"] = str(exc)
+        self._preview_in_editor(res, open_in_editor)
         img_attach = res.get("contact_sheet_jpg") or res.get("contact_sheet")
         if return_image and img_attach:
             res["_image"] = img_attach
@@ -4585,6 +4636,7 @@ class Skills:
         run_qa=True,
         reuse_stages=False,
         return_image=True,
+        open_in_editor=None,
     ):
         from studio.brand import BrandConfirmRequired
         from studio.engines.engine_s import render_engine_s as run_engine_s
@@ -4606,6 +4658,7 @@ class Skills:
             )
         except BrandConfirmRequired as exc:
             return {"ok": False, **exc.payload}
+        self._preview_in_editor(res, open_in_editor)
         grids = res.get("review_grids") or {}
         img_attach = grids.get("16x9") or grids.get("9x16")
         if return_image and img_attach:
@@ -4648,6 +4701,7 @@ class Skills:
         brand=None,
         run_qa=True,
         return_image=True,
+        open_in_editor=None,
     ):
         from studio.brand import BrandConfirmRequired
         from studio.engines.engine_a import render_engine_a as run_engine_a
@@ -4667,6 +4721,7 @@ class Skills:
             )
         except BrandConfirmRequired as exc:
             return {"ok": False, **exc.payload}
+        self._preview_in_editor(res, open_in_editor)
         grids = res.get("review_grids") or {}
         img_attach = grids.get("16x9") or grids.get("9x16")
         if return_image and img_attach:
@@ -5493,7 +5548,8 @@ TOOLS = [
                          "不是工程、不进技能撤销，已经有的层不变（用 set_style 改）。只在连着桌面版时用，先问创作者同不同意；"
                          "editor_context 的 font_hint 会提示默认字体没有中文。",
      S({"font": STR, "missing": {"type": "boolean"}}), lambda k, a: k.set_default_font(a.get("font") or CJK_FONT, a.get("missing") is not False)),
-    ("open_project", "换一个工程打开（桌面版里人会看到它），path 是 .fcproj 文件。mediar 启动时已经打开了一个工程：要改它直接 timeline_overview，"
+    ("open_project", "换一个工程打开（桌面版里人会看到它），path 是 .fcproj 文件。出片后让创作者预览成片的工程就调它（路径在出片结果的 editor_project / fcproj 里）："
+                     "没起 mediarcut 桌面版时会起它并直接打开这个工程。mediar 启动时已经打开了一个工程：要改它直接 timeline_overview，"
                      "不用调这个。之前记的技能都会清掉；桌面版里当前工程有没存的改动时不会打开。",
      S({"path": STR, "save_to": STR}, ["path"]), lambda k, a: k.open_project(a["path"], a.get("save_to"))),
     ("save", "存工程。无头：不给 path 就存到启动时的 --save-to（默认是原工程）。桌面版：不给 path 就存到桌面版当前的工程路径；"
@@ -5551,7 +5607,7 @@ TOOLS = [
          (_ for _ in ()).throw(SkillError("缺少参数 spec：出片规格（先调 plan_video，把它返回的 draft_spec 或落盘的 spec_path 交进来）"))
          if (a.get("spec") in (None, "") and not a.get("spec_path"))
          else k.create_video(a.get("spec"), a.get("out_dir"), int(a.get("concurrency") or 3),
-                             bool(a.get("open_in_editor")), a.get("return_image", True) is not False, a.get("spec_path"))
+                             a.get("open_in_editor"), a.get("return_image", True) is not False, a.get("spec_path"))
      )),
     ("rerender_scene", "【暂未开放 / 质量优化中】FE_12–FE_21 原语局部重渲（rerender_scene）已临时关闭，质量优化后再开放；引擎 S 请使用 render_engine_s(..., reuse_stages=True)。",
      S({"project_dir": STR, "scene_id": STR, "updates": {"type": "object"}, "return_image": {"type": "boolean"}},
@@ -5631,26 +5687,30 @@ TOOLS = [
      S({"family": STR, "query": STR, "limit": INT}),
      lambda k, a: k.list_engine_s_components(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
     ("render_engine_s", "【引擎 S v1.4 舞台渲染器】将案例目录（含 engine_s_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 / 9:16 流动实拍铺底 1080p 成片 + 可编辑多轨 .fcproj + 逐帧排版与全片 QA 报告。"
+                        "出完片结果里 editor_project 是工程路径：已连着 mediarcut 桌面版时自动打开给创作者预览，没连时 open_in_editor=true 起桌面版打开，或之后调 open_project。"
                         "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
      S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
         "concurrency": INT, "brand": {"type": "object"}, "offline_assets": {"type": "boolean"},
-        "run_qa": {"type": "boolean"}, "reuse_stages": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["case_dir"]),
+        "run_qa": {"type": "boolean"}, "reuse_stages": {"type": "boolean"}, "return_image": {"type": "boolean"},
+        "open_in_editor": {"type": "boolean"}}, ["case_dir"]),
      lambda k, a: k.render_engine_s(
          a["case_dir"], a.get("spec_file", "engine_s_spec.json"), a.get("ratios"), a.get("out_dir"),
          a.get("name", "engine_s"), int(a.get("concurrency") or 3), a.get("brand"),
          bool(a.get("offline_assets")), a.get("run_qa", True) is not False, bool(a.get("reuse_stages")),
-         a.get("return_image", True) is not False)),
+         a.get("return_image", True) is not False, a.get("open_in_editor"))),
     ("list_engine_a_templates", "查看引擎 A v6.16 全部 45 套全模态视觉模板目录（支持 family/query 过滤，含 CV_01..07 母版 + KT_01..08 + CH_01..07 + DS_01..05 + MC_01..05 + IM_01..03 + OV_01..10）及 6 套内置高定 UI 配色（支持自定义 HEX 主色）。免费。",
      S({"family": STR, "query": STR, "limit": INT}),
      lambda k, a: k.list_engine_a_templates(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
     ("render_engine_a", "【引擎 A v6.16 全模态主渲染器】将案例目录（含 engine_a_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 + 9:16 全模态（强相关实拍+OV_*透明锚点 × 实拍铺底/微动态母版舞台 × 圆角梗图视窗 × 可选数字人）1080p 双母版 + 可编辑多轨 .fcproj + 全栈 G4–G18 QA 报告。"
+                        "出完片结果里 editor_project 是工程路径：已连着 mediarcut 桌面版时自动打开给创作者预览，没连时 open_in_editor=true 起桌面版打开，或之后调 open_project。"
                         "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
      S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
-        "concurrency": INT, "brand": {"type": "object"}, "run_qa": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["case_dir"]),
+        "concurrency": INT, "brand": {"type": "object"}, "run_qa": {"type": "boolean"}, "return_image": {"type": "boolean"},
+        "open_in_editor": {"type": "boolean"}}, ["case_dir"]),
      lambda k, a: k.render_engine_a(
          a["case_dir"], a.get("spec_file", "engine_a_spec.json"), a.get("ratios"), a.get("out_dir"),
          a.get("name", "final"), int(a.get("concurrency") or 3), a.get("brand"),
-         a.get("run_qa", True) is not False, a.get("return_image", True) is not False)),
+         a.get("run_qa", True) is not False, a.get("return_image", True) is not False, a.get("open_in_editor"))),
     ("list_providers", "查看当前生效的配音、数字人、生图服务（配音 / 数字人：单次入参 BYOK → MEDIAR_HOME/providers.json / MEDIAR_* → 贾维斯托管 JARVIS_* → 本地/直通兜底；"
                        "生图：单次入参 → providers.json 的 image → 已连接的 mediar 账号（经 mediar 生成、按张扣钱包）；密钥自动脱敏）。",
      S({}), lambda k, a: k.list_providers()),
