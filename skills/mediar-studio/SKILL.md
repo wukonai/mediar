@@ -77,4 +77,4 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 ## 六、输出目录
 
 - 不给 `out_dir` / `out_path` 时放进 mediar 工作区（`MEDIAR_WORKSPACE`，默认 `~/Mediar`）按种类分的新目录（`videos/`、`covers/`、`audio/`、`avatar/`、`media/`、`publish/`），不覆盖以前的作品；做完把结果里的路径告诉创作者。创作者指定了路径就按指定的传。
-- 出的 `.fcproj` 可以用 `open_project` 在 mediar 编辑器里打开接着改；改工程里的图层、关键帧和字幕轨时照技能 `mediar-workflow`。
+- 出的 `.fcproj` 在 mediarcut 里预览、接着改：`render_engine_a` / `render_engine_s` 的结果里 `editor_project` 就是要打开的工程（有 16:9 取 16:9，只有竖版取 9:16）。已经连着 mediarcut 桌面版时出完片自动打开，结果里 `opened_in_editor` 为 true；没连时 `editor_hint` 写着怎么开：调 `open_project(path=<editor_project>)`（没起桌面版会起它，并直接打开这个工程），或者出片时带 `open_in_editor=true`。出完片要让创作者看工程时照这个做，别只报一个 `.fcproj` 路径；`open_editor_note` 里有 `[editor_missing]` 就先问创作者要不要装编辑器（`mediar_runtime`）。改工程里的图层、关键帧和字幕轨时照技能 `mediar-workflow`。
