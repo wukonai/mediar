@@ -13,7 +13,8 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from studio import CHROME_HTML_RENDERER, TEMPLATES_CLOUD_ROOT, brain_client, ffmpeg_compat
+from studio import CHROME_HTML_RENDERER, TEMPLATES_CLOUD_ROOT, brain_client, clip_focus, ffmpeg_compat
+from studio.engines import clip_guard
 from studio.color.presets import COLOR_GRADES
 from studio.local_render_server import EphemeralRenderServer
 from studio.runtime import require_fe_primitives_enabled
@@ -68,6 +69,40 @@ def _build_kept_speech_segments(
     return segs or [(0.0, total_dur)]
 
 
+LOOP_XFADE_S = 0.5  # 素材比要用的这段短、得从头再放时，接缝处叠化多久
+
+
+def _looped_source(src: Path, start_s: float, need_s: float, work: Path, name: str, fps: int) -> Tuple[Path, float]:
+    """素材（从 ``start_s`` 起）放不满 ``need_s`` 秒时，做一条首尾叠化接起来的加长版，返回 ``(新素材, 新入点)``。
+
+    ``-stream_loop`` 直接从头再放，接缝那一帧画面硬跳（走过去的人瞬移回原地、日落亮回白天）。
+    做成叠化后接缝是一次柔和的交叉淡化；够长的素材、短到没法做接缝的素材（< 1.5 秒）都不动。
+    """
+    total = clip_guard.source_duration(src)
+    if not total:
+        return src, start_s
+    avail = total - max(0.0, start_s)
+    if avail >= need_s + 0.05 or avail < 1.5:
+        return src, start_s
+    x = min(LOOP_XFADE_S, avail / 4.0)
+    n = max(2, min(8, int(-(-(need_s - x) // (avail - x)))))
+    labels = "".join(f"[s{i}]" for i in range(n))
+    fc = [f"[0:v]trim=start={max(0.0, start_s):.3f}:end={total:.3f},setpts=PTS-STARTPTS,fps={fps},format=yuv420p,split={n}{labels}"]
+    length, prev = avail, "s0"
+    for i in range(1, n):
+        cur = f"x{i}"
+        fc.append(f"[{prev}][s{i}]xfade=transition=fade:duration={x:.3f}:offset={length - x:.3f}[{cur}]")
+        length += avail - x
+        prev = cur
+    out = work / f"{name}_looped.mp4"
+    ffmpeg_compat.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-filter_complex", ";".join(fc), "-map", f"[{prev}]",
+         "-an", "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(out)],
+        check=True,
+    )
+    return out, 0.0
+
+
 def _prepare_clean_clip(
     src_path: Path,
     out_path: Path,
@@ -83,8 +118,12 @@ def _prepare_clean_clip(
     focus_xy: Tuple[float, float] = (0.5, 0.45),
     vignette: bool = True,
     exact_frames: Optional[int] = None,
+    subject_framing: bool = False,
 ) -> Path:
     """Normalize any real HD video or photo into exact WxH @ fps with optional punch-in crop & smooth push.
+
+    ``subject_framing``：源片和目标画幅比例不同时，多出来的那一边不取正中，按这一段素材自己的画面找主体
+    （``studio.clip_focus``，只在镜头稳、动的东西集中在一处、比正中明显更好时才离开正中；没把握照 ``focus_xy`` 走）。
 
     ``exact_frames``：这一段要正好这么多帧（要一段段拼起来、切点得落在计划的那一帧上的调用方给它）。
     只按秒截（``-t`` 写到毫秒）时，帧数除以帧率不是整毫秒的段会多出一帧（20 帧 = 0.6667 秒写成 0.667），
@@ -96,7 +135,14 @@ def _prepare_clean_clip(
     is_img = src.suffix.lower() in _IMG_EXTS
     g = None if grade_id == "none" else (COLOR_GRADES.get(grade_id) or COLOR_GRADES["documentary_dark"])
     frames = max(1, int(exact_frames)) if exact_frames is not None else max(1, int(round(duration_s * fps)))
+    if not is_img:
+        src, start_s = _looped_source(src, start_s, frames / fps, out.parent, out.stem, fps)
     fx, fy = max(0.15, min(0.85, focus_xy[0])), max(0.15, min(0.85, focus_xy[1]))
+    subject: Optional[Dict[str, Any]] = None
+    if subject_framing and not is_img:
+        found = clip_focus.find_subject(src, start_s=start_s, dur_s=frames / fps, out_aspect=width / height)
+        if found and found.get("clear"):
+            subject = found
 
     # Base scale incorporates punch-in scale_factor + smooth push headroom
     extra_push = min(0.14, abs(push_pct_per_s) / 100.0 * duration_s)
@@ -110,8 +156,25 @@ def _prepare_clean_clip(
         # 按帧数截的段从第 0 帧起就要有画面：入点落在源片两帧之间时，补上开头那一帧
         f"fps={fps}:start_time=0" if exact_frames is not None else f"fps={fps}",
         f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
-        f"crop={sw}:{sh}",
+        # 源片和目标画幅比例不同时，多出来的那一边按 focus_xy 取（不再一律取正中：竖屏口播塞进横窗时正中是下巴）
+        f"crop={sw}:{sh}:x='(iw-{sw})*{fx:.3f}':y='(ih-{sh})*{fy:.3f}'",
     ]
+    if subject is not None:
+        # 主体在源画面里的位置换算成放大后的像素，把主体放到裁出来的窗口中间（贴着边时夹在画面里）；
+        # 后面的推拉 / 最后一刀裁剪要围着主体在窗口里的位置，不再是 focus_xy
+        iw0, ih0 = subject["src_size"]
+        zoom = max(sw / iw0, sh / ih0)
+        full_w, full_h = iw0 * zoom, ih0 * zoom
+        if subject["axis"] == "x":
+            sx = subject["x"]
+            x0 = max(0.0, min(full_w - sw, sx * full_w - sw / 2))
+            parts[-1] = f"crop={sw}:{sh}:x='max(0,min(iw-{sw},iw*{sx:.4f}-{sw}/2))':y='(ih-{sh})*{fy:.3f}'"
+            fx = max(0.0, min(1.0, (sx * full_w - x0) / sw))
+        else:
+            sy = subject["y"]
+            y0 = max(0.0, min(full_h - sh, sy * full_h - sh / 2))
+            parts[-1] = f"crop={sw}:{sh}:x='(iw-{sw})*{fx:.3f}':y='max(0,min(ih-{sh},ih*{sy:.4f}-{sh}/2))'"
+            fy = max(0.0, min(1.0, (sy * full_h - y0) / sh))
     if extra_push > 0.005:
         if push_pct_per_s >= 0:
             cw = f"round({sw}-({sw}-{width})*min(1,n/{frames}))"
@@ -614,12 +677,22 @@ def _render_fe_16_cinema_letterbox_commentary(
     if pool:
         bar_h = int(round(height * 0.122 / 2) * 2)  # 132px top & bottom on 1080p -> exact 2.35:1 aperture (1920x816)
         ap_h = height - 2 * bar_h
+        black_skipped: List[Dict[str, Any]] = []
+
+        def _clear_of_black(mp: Path, st: float, want_s: float) -> float:
+            # 原片里片中的淡出黑场不能落进要用的这一段：口播还在讲，画面一片黑，像出了故障
+            new_st, skipped = clip_guard.clean_window_start(mp, st, want_s)
+            for a, b in skipped:
+                black_skipped.append({"clip": mp.name, "black_s": [a, b], "start_s": new_st})
+            return new_st
+
         if len(pool) >= 2:
             n_segs = min(len(pool), max(2, int(round(dur / 4.2))))
             seg_d = dur / n_segs
             seg_paths: List[Path] = []
             for idx in range(n_segs):
                 mp, st = pool[idx % len(pool)]
+                st = _clear_of_black(mp, st, seg_d)
                 sp = seg_dir / f"clip_{idx:02d}.mp4"
                 _prepare_clean_clip(
                     mp, sp, width=width, height=ap_h, duration_s=seg_d, start_s=st, fps=fps,
@@ -659,6 +732,7 @@ def _render_fe_16_cinema_letterbox_commentary(
             )
         else:
             src_one, st_one = pool[0]
+            st_one = _clear_of_black(src_one, st_one, dur)
             mid_one = seg_dir / "mid_single.mp4"
             _prepare_clean_clip(
                 src_one, mid_one, width=width, height=ap_h, duration_s=dur, start_s=st_one, fps=fps,
@@ -682,6 +756,8 @@ def _render_fe_16_cinema_letterbox_commentary(
                 check=True,
             )
         p["_has_live_video"] = True
+        if black_skipped:
+            p["_clip_black_skipped"] = black_skipped
     else:
         _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#050608")
         p["_has_live_video"] = False
@@ -709,6 +785,88 @@ def _make_solid_canvas(
         check=True,
     )
     return out_raw
+
+
+SCREEN_ZOOM_DEFAULT = 1.6
+SCREEN_ZOOM_MIN_HOLD_S = 1.2
+SCREEN_ZOOM_MAX_LOOKBACK_S = 3.0
+
+
+def _plan_screen_zooms(
+    video: Path,
+    events: List[Dict[str, Any]],
+    dur: float,
+    *,
+    width: int,
+    height: int,
+) -> List[Dict[str, Any]]:
+    """把录屏教程的放大事件落成「放大哪里、放大多少、从几秒到几秒」，并把结果写回事件（``zoomed`` / ``scale`` / ``focus``）。
+
+    事件自己带了 ``x`` / ``y`` 就按它放；没带的看录屏：那一小段里发生变化的那一块是落点，
+    整页在变或几乎没变就不放大（落点不能随手摆）。倍率没写默认 1.6。事件之间留出缩回去的时间，不叠加。
+    """
+    from studio.engines import screen_focus
+
+    plan: List[Dict[str, Any]] = []
+    ordered = sorted((e for e in events), key=lambda e: float(e.get("t0", 0.0)))
+    for i, e in enumerate(ordered):
+        try:
+            t0 = float(e.get("t0", 0.0))
+            t1 = float(e.get("t1", t0 + SCREEN_ZOOM_MIN_HOLD_S))
+        except (TypeError, ValueError):
+            continue
+        scale = float(e.get("scale") or SCREEN_ZOOM_DEFAULT)
+        if scale <= 1.05 or e.get("img") or e.get("code_lines"):
+            continue
+        t1 = max(t1, t0 + SCREEN_ZOOM_MIN_HOLD_S)
+        nxt = float(ordered[i + 1].get("t0", dur)) if i + 1 < len(ordered) else dur
+        t1 = min(t1, nxt - 0.1, dur - 0.1)
+        if t1 - t0 < 0.6 or t0 >= dur - 0.7:
+            continue
+        if e.get("x") is not None and e.get("y") is not None:
+            fx, fy = float(e["x"]), float(e["y"])
+        else:
+            look0 = max(0.0, t0 - 0.3)
+            look1 = min(t1, look0 + SCREEN_ZOOM_MAX_LOOKBACK_S)
+            hit = screen_focus.activity_focus(video, look0, look1, width=width, height=height)
+            if hit is None:
+                continue
+            fx, fy = hit["x"], hit["y"]
+        plan.append({
+            "t0": max(0.1, t0), "t1": t1,
+            "x": max(0.15, min(0.85, fx)), "y": max(0.15, min(0.85, fy)),
+            "scale": max(1.18, min(2.4, scale)),
+        })
+        e["zoomed"] = True
+        e["scale"] = round(plan[-1]["scale"], 3)
+        e["focus"] = [round(plan[-1]["x"], 4), round(plan[-1]["y"], 4)]
+    return plan
+
+
+def _screen_zoom_filter(plan: List[Dict[str, Any]], *, dur: float, width: int, height: int, fps: int) -> str:
+    """多个放大事件连成一条 zoompan：每个事件一条余弦缓入缓出的包络，倍率和落点都按包络加权。"""
+    z_terms: List[str] = []
+    x_terms: List[str] = []
+    y_terms: List[str] = []
+    for ev in plan:
+        f0 = max(1, int(round(ev["t0"] * fps)))
+        f1 = max(f0 + 6, int(round(ev["t1"] * fps)))
+        fr = max(2, int(round(max(0.18, min((ev["t1"] - ev["t0"]) * 0.35, 0.40)) * fps)))
+        env = (
+            f"if(lt(on,{f0}),0,"
+            f"if(lt(on,{f0 + fr}),0.5-0.5*cos(PI*(on-{f0})/{fr}),"
+            f"if(lte(on,{f1 - fr}),1,"
+            f"if(lt(on,{f1}),0.5-0.5*cos(PI*({f1}-on)/{fr}),0))))"
+        )
+        z_terms.append(f"{ev['scale'] - 1.0:.4f}*{env}")
+        x_terms.append(f"{ev['x'] - 0.5:.4f}*{env}")
+        y_terms.append(f"{ev['y'] - 0.5:.4f}*{env}")
+    z_expr = "max(1.0,1+" + "+".join(z_terms) + ")"
+    cx = "(0.5+" + "+".join(x_terms) + ")"
+    cy = "(0.5+" + "+".join(y_terms) + ")"
+    x_expr = f"max(0,min(iw-iw/zoom,iw*{cx}-iw/zoom/2))"
+    y_expr = f"max(0,min(ih-ih/zoom,ih*{cy}-ih/zoom/2))"
+    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},setsar=1,format=yuv420p"
 
 
 def _render_fe_17_screen_demo_zoom(
@@ -745,30 +903,12 @@ def _render_fe_17_screen_demo_zoom(
             push_pct_per_s=0.0,
             vignette=False,
         )
-        zoom_events = [e for e in (p.get("zoom_events") or []) if isinstance(e, dict)]
-        active_z = next((e for e in zoom_events if float(e.get("scale", 1.0)) > 1.05), None)
+        zoom_events = [dict(e) for e in (p.get("zoom_events") or []) if isinstance(e, dict)]
+        plan = _plan_screen_zooms(norm, zoom_events, dur, width=width, height=height)
+        p["zoom_events"] = zoom_events
         base_main = seg_dir / "screen_zoomed.mp4"
-        if active_z:
-            fx = max(0.15, min(0.85, float(active_z.get("x", 0.50))))
-            fy = max(0.15, min(0.85, float(active_z.get("y", 0.45))))
-            z_max = max(1.18, min(2.4, float(active_z.get("scale", 1.55))))
-            z0 = max(0.10, min(dur - 0.80, float(active_z.get("t0", dur * 0.2))))
-            z1 = max(z0 + 0.50, min(dur - 0.10, float(active_z.get("t1", dur * 0.8))))
-            ramp = max(0.18, min((z1 - z0) * 0.35, 0.40))
-            f0 = max(1, int(round(z0 * fps)))
-            f1 = max(f0 + 6, int(round(z1 * fps)))
-            fr = max(2, int(round(ramp * fps)))
-            dz = z_max - 1.0
-            z_expr = (
-                f"max(1.0,1+"
-                f"if(lt(on,{f0}),0,"
-                f"if(lt(on,{f0 + fr}),{dz:.4f}*(0.5-0.5*cos(PI*(on-{f0})/{fr})),"
-                f"if(lte(on,{f1 - fr}),{dz:.4f},"
-                f"if(lt(on,{f1}),{dz:.4f}*(0.5-0.5*cos(PI*({f1}-on)/{fr})),0)))))"
-            )
-            x_expr = f"max(0,min(iw-iw/zoom,iw*{fx:.4f}-iw/zoom/2))"
-            y_expr = f"max(0,min(ih-ih/zoom,ih*{fy:.4f}-ih/zoom/2))"
-            vf = f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},setsar=1,format=yuv420p"
+        if plan:
+            vf = _screen_zoom_filter(plan, dur=dur, width=width, height=height, fps=fps)
             ffmpeg_compat.run(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -992,8 +1132,9 @@ def _render_fe_20_dual_speaker_podcast(
             pane_w, pane_h = 884, 720
             x_a, y_a = 64, 152
             x_b, y_b = 64 + pane_w + 24, 152
-        ca = _prepare_clean_clip(sa, seg_dir / "spk_a.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False)
-        cb = _prepare_clean_clip(sb, seg_dir / "spk_b.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False)
+        # 口播机位里人的头在上三分之一：源片比窗口更竖时取偏上的一条，别取到下巴
+        ca = _prepare_clean_clip(sa, seg_dir / "spk_a.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False, focus_xy=(0.5, 0.15))
+        cb = _prepare_clean_clip(sb, seg_dir / "spk_b.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False, focus_xy=(0.5, 0.15))
         fc = (
             f"color=c=#111012:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
             f"[bg][0:v]overlay={x_a}:{y_a}:shortest=1[tmp];"
@@ -1035,6 +1176,41 @@ def _render_fe_20_dual_speaker_podcast(
     return out_raw, p
 
 
+def _fe21_plan_rows(p: Dict[str, Any], pool: List[Tuple[Path, float]], dur: float, fps: int) -> List[Tuple[int, int]]:
+    """FE_21 的镜头表（``shot_plan``：每项 ``t0`` + 用哪条素材 ``clip``）→ ``[(素材序号, 帧数)]``。
+
+    换镜头的帧号 = 镜头表里的时间取整到帧，各段帧数加起来正好是总帧数；没有镜头表、或一项也对不上素材时返回空，
+    调用方退回等距轮着用。
+    """
+    raw = [r for r in (p.get("shot_plan") or []) if isinstance(r, dict)]
+    if not raw:
+        return []
+    by_path = {str(mp): k for k, (mp, _st) in enumerate(pool)}
+    total = max(1, int(round(dur * fps)))
+    rows = sorted(raw, key=lambda r: float(r.get("t0", 0.0) or 0.0))
+    starts: List[Tuple[int, int]] = []
+    for n, r in enumerate(rows):
+        f0 = 0 if n == 0 else max(0, min(total - 1, int(round(float(r.get("t0", 0.0) or 0.0) * fps))))
+        if starts and f0 - starts[-1][0] < 3:
+            continue
+        clip = Path(str(r.get("clip") or "")).expanduser()
+        try:
+            clip = clip.resolve()
+        except OSError:
+            pass
+        k = by_path.get(str(clip))
+        if k is None:
+            k = (starts[-1][1] + 1) % len(pool) if starts else 0
+        starts.append((f0, k))
+    if not starts:
+        return []
+    out: List[Tuple[int, int]] = []
+    for n, (f0, k) in enumerate(starts):
+        f1 = starts[n + 1][0] if n + 1 < len(starts) else total
+        out.append((k, max(1, f1 - f0)))
+    return out
+
+
 def _render_fe_21_cinematic_vlog_coach(
     sc: Dict[str, Any],
     work_dir: Path,
@@ -1047,6 +1223,8 @@ def _render_fe_21_cinematic_vlog_coach(
     """FE_21_cinematic_vlog_coach: creator camera polish for fitness coach / poetic craft / travel doc / comedy beat-sync."""
     p = dict(sc.get("props") or {})
     dur = float(sc["duration_s"])
+    # 素材和画幅比例不同时按这一段画面找主体（只在有把握时才离开正中，见 studio/clip_focus.py）；规格写 false 就一律取正中
+    subject_framing = bool(p.get("subject_framing", True))
     out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
     seg_dir = work_dir / f"{sc['id']}_fe21"
     seg_dir.mkdir(parents=True, exist_ok=True)
@@ -1069,13 +1247,26 @@ def _render_fe_21_cinematic_vlog_coach(
             pool.append((src, float(p.get("start_s", 0.0))))
 
     if len(pool) >= 2:
-        n_segs = min(len(pool), max(2, int(round(dur / 3.5))))
-        seg_d = dur / n_segs
+        # 镜头表（规格里的 shot_plan）按口播的句子换镜头、每个镜头用哪条素材也写好了；
+        # 老规格没有镜头表：每段约 3.5 秒、按顺序轮着用。轮到同一条时入点往后挪一段，不重复同一画面。
+        # 总帧数按整数分到每段（按帧数截），拼起来正好是计划帧数，不会因取整少帧。
+        plan_rows = _fe21_plan_rows(p, pool, dur, fps)
+        if plan_rows:
+            seg_specs = plan_rows
+        else:
+            n_segs = max(2, int(round(dur / 3.5)))
+            total_frames = max(1, int(round(dur * fps)))
+            base_f, extra_f = divmod(total_frames, n_segs)
+            seg_specs = [(idx % len(pool), base_f + (1 if idx < extra_f else 0)) for idx in range(n_segs)]
         seg_paths: List[Path] = []
-        for idx in range(n_segs):
-            mp, st = pool[idx % len(pool)]
+        cursor: Dict[int, float] = {}
+        for idx, (k, nf) in enumerate(seg_specs):
+            mp, st = pool[k]
+            seg_len = nf / fps
+            start = st + cursor.get(k, 0.0)
+            cursor[k] = cursor.get(k, 0.0) + seg_len
             sp = seg_dir / f"clip_{idx:02d}.mp4"
-            _prepare_clean_clip(mp, sp, width=width, height=height, duration_s=seg_d, start_s=st, fps=fps, grade_id="none", push_pct_per_s=0.6 if idx % 2 == 0 else -0.5, vignette=False)
+            _prepare_clean_clip(mp, sp, width=width, height=height, duration_s=seg_len, start_s=start, fps=fps, grade_id="none", push_pct_per_s=0.6 if idx % 2 == 0 else -0.5, vignette=False, exact_frames=nf, subject_framing=subject_framing)
             seg_paths.append(sp)
         lst = seg_dir / "concat.txt"
         lst.write_text("".join(f"file '{sp.resolve()}'\n" for sp in seg_paths), encoding="utf-8")
@@ -1093,7 +1284,7 @@ def _render_fe_21_cinematic_vlog_coach(
         p["_has_live_footage"] = True
     elif len(pool) == 1:
         mp, st = pool[0]
-        _prepare_clean_clip(mp, out_raw, width=width, height=height, duration_s=dur, start_s=st, fps=fps, grade_id="none", push_pct_per_s=0.5, vignette=False)
+        _prepare_clean_clip(mp, out_raw, width=width, height=height, duration_s=dur, start_s=st, fps=fps, grade_id="none", push_pct_per_s=0.5, vignette=False, subject_framing=subject_framing)
         p["_has_live_footage"] = True
     else:
         sub_mode = str(p.get("sub_mode") or "fitness_coach").lower()

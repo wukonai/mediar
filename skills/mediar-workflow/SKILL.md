@@ -15,6 +15,7 @@ description: 用 mediar 剪辑工具（timeline_overview、set_text、retime、s
    - 按文字找用 `find_elements`；首次接手工程先调 `timeline_overview` 看全貌；查单元素详细样式/动画/转场用 `inspect_element`。
    - 按口播词找时刻用 `locate_words`（若返回按字幕估算的结果，回话说明是估的；手上有逐字时间先 `import_word_timing`）。
    - 确认某时刻画面构图或遮挡用 `preview_frame`（`return_image=true` 可直接看图）。
+   - **要求有两种以上理解时先问**（「这里太乱了」「节奏不对」）：调 `interview(action="ask", question=…, options=[三个具体改法])` 让创作者挑（第四个「其他：自己说」mediar 自动加），挑完再动手；规矩见技能 `mediar-interview`。
 2. **选对工具动手改**
    - **改字 / 重点 / 数字 / 全片替换**：`set_text`（局部换词给 `replace`，贴身框会自动适配）；标/去重点色用 `emphasize`（去掉加 `clear=true`）；改数字卡目标值用 `set_number`（若质检报停不到目标值，先 `undo` 再带 `land=true` 重做）；全片统一改词用 `replace_all`。
    - **改时间 / 动画 / 拆合字幕 / 删挪**：改起止用 `retime`（留意返回的 `linked_moved` / `linked_skipped` 并告知未联动项）；只调内部动画时刻用 `shift_animation`；拆合字幕用 `split_caption` / `merge_captions`；删除用 `delete_element`（只删某层给 `contains`；删舞台卡后若 `linked_left` 留有空底板且不补卡，撤销后带 `linked=true` 重删）；挪位置用 `move_element`（字幕位置不动，别的元素让位）。

@@ -7,6 +7,7 @@
  * highlighter, and crops tightly to a target CSS selector (or clean retina viewport PNG).
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -39,7 +40,14 @@ async function findChrome() {
 }
 
 function parseArgs(argv) {
-  const out = { width: 1440, height: 960, scale: 2.0, waitMs: 2500, dismissPopups: true };
+  const out = {
+    width: 1440,
+    height: 960,
+    scale: 2.0,
+    waitMs: 2500,
+    timeoutMs: 45000,
+    dismissPopups: true,
+  };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === "--url") out.url = argv[++i];
@@ -50,9 +58,14 @@ function parseArgs(argv) {
     else if (k === "--height") out.height = Number(argv[++i]);
     else if (k === "--scale") out.scale = Number(argv[++i]);
     else if (k === "--wait-ms") out.waitMs = Number(argv[++i]);
+    else if (k === "--timeout-ms") out.timeoutMs = Number(argv[++i]);
+    else if (k === "--ready-selector") out.readySelector = argv[++i];
     else if (k === "--no-dismiss") out.dismissPopups = false;
   }
   if (!out.url || !out.out) throw new Error("需要 --url 与 --out 参数");
+  if (!Number.isFinite(out.waitMs) || out.waitMs < 0) throw new Error("--wait-ms 不能小于 0");
+  if (!Number.isFinite(out.timeoutMs) || out.timeoutMs < 1000) throw new Error("--timeout-ms 不能小于 1000");
+  if (out.waitMs + 1000 > out.timeoutMs) throw new Error("--wait-ms 必须比 --timeout-ms 至少短 1000ms");
   return out;
 }
 
@@ -61,6 +74,7 @@ class CDPClient {
     this.wsUrl = wsUrl;
     this.id = 0;
     this.pending = new Map();
+    this.mainStatus = 0; // 主文档最后一次响应的 HTTP 状态（跳转后取最后一个）
   }
   async connect() {
     this.ws = new WebSocket(this.wsUrl);
@@ -70,6 +84,11 @@ class CDPClient {
     });
     this.ws.addEventListener("message", (ev) => {
       const msg = JSON.parse(String(ev.data));
+      // 只认顶层框架的文档响应（页面目标的主框架 id 就是 targetId）
+      if (msg.method === "Network.responseReceived" && msg.params && msg.params.type === "Document"
+          && msg.params.frameId === this.mainFrameId) {
+        this.mainStatus = Number(msg.params.response && msg.params.response.status) || 0;
+      }
       if (msg.id && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -92,8 +111,62 @@ class CDPClient {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTimeout(promise, timeoutMs, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} 超时（${timeoutMs}ms）`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function evaluatePage(cdp, expression, sessionId, timeoutMs, label) {
+  const result = await withTimeout(
+    cdp.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId),
+    timeoutMs,
+    label,
+  );
+  if (result.exceptionDetails) {
+    throw new Error(`${label} 失败: ${result.exceptionDetails.text || "页面脚本异常"}`);
+  }
+  return (result.result && result.result.value) || {};
+}
+
+async function waitForReady(cdp, sessionId, cfg) {
+  const deadline = cfg.deadline;
+  const selector = JSON.stringify((cfg.readySelector || "").trim());
+  const expression = `(function() {
+    const selector = ${selector};
+    return {
+      readyState: document.readyState,
+      selectorFound: !selector || Boolean(document.querySelector(selector)),
+      href: location.href,
+    };
+  })()`;
+  let last = {};
+  while (Date.now() < deadline) {
+    last = await evaluatePage(cdp, expression, sessionId, Math.min(5000, Math.max(1, deadline - Date.now())), "页面就绪检查");
+    if (last.readyState !== "loading" && last.selectorFound) return last;
+    await sleep(Math.min(200, Math.max(25, deadline - Date.now())));
+  }
+  if (cfg.readySelector && !last.selectorFound) {
+    throw new Error(`页面就绪检查失败：未找到 ready_selector ${cfg.readySelector}`);
+  }
+  throw new Error(`页面就绪检查失败：readyState=${last.readyState || "unknown"}`);
+}
+
 async function main() {
   const cfg = parseArgs(process.argv.slice(2));
+  cfg.deadline = Date.now() + cfg.timeoutMs;
   const chromeBin = await findChrome();
   const userDir = await fs.mkdtemp(path.join(os.tmpdir(), "mediar_ev_chrome_"));
   const proc = spawn(chromeBin, [
@@ -112,32 +185,55 @@ async function main() {
   try {
     const wsUrl = await new Promise((resolve, reject) => {
       let stderr = "";
-      const timer = setTimeout(() => reject(new Error("Chrome 启动超时: " + stderr)), 30000);
+      let settled = false;
+      const remaining = () => Math.max(1, cfg.deadline - Date.now());
+      const timer = setTimeout(() => {
+        settled = true;
+        clearInterval(poll);
+        reject(new Error("Chrome 启动超时: " + stderr));
+      }, remaining());
       const poll = setInterval(async () => {
+        if (settled) return;
         try {
           const [port, wsPath] = (await fs.readFile(path.join(userDir, "DevToolsActivePort"), "utf-8")).split(/\r?\n/);
-          if (port && wsPath) { clearTimeout(timer); clearInterval(poll); resolve(`ws://127.0.0.1:${port.trim()}${wsPath.trim()}`); }
+          if (port && wsPath) {
+            settled = true;
+            clearTimeout(timer);
+            clearInterval(poll);
+            resolve(`ws://127.0.0.1:${port.trim()}${wsPath.trim()}`);
+          }
         } catch {}
       }, 100);
       proc.stderr.on("data", (d) => {
+        if (settled) return;
         stderr += d.toString();
         const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (m) { clearTimeout(timer); clearInterval(poll); resolve(m[1]); }
+        if (m) {
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(poll);
+          resolve(m[1]);
+        }
       });
     });
 
     const cdp = new CDPClient(wsUrl);
-    await cdp.connect();
-    const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-    await cdp.send("Page.enable", {}, sessionId);
-    await cdp.send("Runtime.enable", {}, sessionId);
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
+    const remaining = () => Math.max(1, cfg.deadline - Date.now());
+    await withTimeout(cdp.connect(), remaining(), "连接 Chrome CDP");
+    const { targetId } = await withTimeout(cdp.send("Target.createTarget", { url: "about:blank" }), remaining(), "创建页面");
+    const { sessionId } = await withTimeout(cdp.send("Target.attachToTarget", { targetId, flatten: true }), remaining(), "连接页面");
+    cdp.mainFrameId = targetId;
+    await withTimeout(cdp.send("Network.enable", {}, sessionId), remaining(), "启用网络事件");
+    await withTimeout(cdp.send("Page.enable", {}, sessionId), remaining(), "启用页面调试");
+    await withTimeout(cdp.send("Runtime.enable", {}, sessionId), remaining(), "启用页面脚本");
+    await withTimeout(cdp.send("Emulation.setDeviceMetricsOverride", {
       width: cfg.width, height: cfg.height, deviceScaleFactor: cfg.scale, mobile: false,
-    }, sessionId);
+    }, sessionId), remaining(), "设置截图尺寸");
 
-    await cdp.send("Page.navigate", { url: cfg.url }, sessionId);
-    await new Promise((r) => setTimeout(r, Math.max(800, cfg.waitMs)));
+    await withTimeout(cdp.send("Page.navigate", { url: cfg.url }, sessionId), remaining(), "打开网页");
+    await sleep(Math.min(Math.max(800, cfg.waitMs), remaining()));
+    if (Date.now() >= cfg.deadline) throw new Error(`页面加载超过 ${cfg.timeoutMs}ms`);
+    const ready = await waitForReady(cdp, sessionId, cfg);
 
     const prepExpr = `(function() {
       let dismissed = 0;
@@ -185,9 +281,12 @@ async function main() {
       }
       let clip = null;
       const sel = ${JSON.stringify(cfg.selector || "")}.trim();
+      let targetFound = !sel;
+      let targetUsable = !sel;
       if (sel) {
         const target = document.querySelector(sel);
         if (target) {
+          targetFound = true;
           // Hide sticky top navbars when cropping an inner table/article so nothing overlaps the evidence
           for (const nav of document.querySelectorAll("nav, header")) {
             const st = getComputedStyle(nav);
@@ -197,6 +296,7 @@ async function main() {
           const absX = r.left + window.scrollX;
           const absY = r.top + window.scrollY;
           if (r.width > 80 && r.height > 60) {
+            targetUsable = true;
             let cy = Math.max(0, absY - 16);
             let ch = Math.min(1400, r.height + 32);
             if (firstHlEl && r.height > 760) {
@@ -209,20 +309,63 @@ async function main() {
           }
         }
       }
-      return { title: document.title || "", dismissed, hlCount, clip };
+      const text = (document.body && document.body.innerText || "").replace(/\s+/g, " ").trim();
+      const canonical = document.querySelector("link[rel='canonical']");
+      const warnings = [];
+      if (sel && !targetFound) warnings.push("selector 未找到: " + sel);
+      if (sel && targetFound && !targetUsable) warnings.push("selector 内容尺寸过小，未生成裁剪区域: " + sel);
+      if (needle && hlCount === 0) warnings.push("highlight_text 未命中: " + needle);
+      return {
+        title: document.title || "",
+        final_url: location.href,
+        canonical_url: canonical && canonical.href || "",
+        dismissed,
+        hlCount,
+        clip,
+        targetFound,
+        targetUsable,
+        readySelectorFound: ${JSON.stringify(Boolean(cfg.readySelector))} ? Boolean(document.querySelector(${JSON.stringify(cfg.readySelector || "")})) : true,
+        content_excerpt: text.slice(0, 4000),
+      content_hash_scope: "excerpt_4000_chars",
+        warnings,
+      };
     })()`.replace("cfgW", String(cfg.width));
 
-    const evalRes = await cdp.send("Runtime.evaluate", { expression: prepExpr, returnByValue: true }, sessionId);
-    const meta = (evalRes.result && evalRes.result.value) || {};
-    await new Promise((r) => setTimeout(r, 350));
+    const meta = await evaluatePage(cdp, prepExpr, sessionId, remaining(), "页面证据准备");
+    if (cfg.selector && (!meta.targetFound || !meta.targetUsable)) {
+      throw new Error(`页面证据准备失败：selector 不存在或内容尺寸不足 ${cfg.selector}`);
+    }
+    if (cdp.mainStatus >= 400) {
+      throw new Error(`网页返回 HTTP ${cdp.mainStatus}（${meta.title || "无标题"}），截到的是错误页，不能当证据：${cfg.url}`);
+    }
+    await sleep(350);
 
     const shotParams = { format: "png", fromSurface: true, captureBeyondViewport: Boolean(meta.clip) };
     if (meta.clip) shotParams.clip = meta.clip;
-    const { data } = await cdp.send("Page.captureScreenshot", shotParams, sessionId);
+    const { data } = await withTimeout(cdp.send("Page.captureScreenshot", shotParams, sessionId), remaining(), "截取网页证据");
     await fs.mkdir(path.dirname(path.resolve(cfg.out)), { recursive: true });
     await fs.writeFile(cfg.out, Buffer.from(data, "base64"));
     cdp.close();
-    console.log(JSON.stringify({ ok: true, out: path.resolve(cfg.out), title: meta.title || "", dismissed_popups: meta.dismissed || 0, highlighted_matches: meta.hlCount || 0, clipped: Boolean(meta.clip) }));
+    const contentExcerpt = meta.content_excerpt || "";
+    const contentSha256 = createHash("sha256").update(contentExcerpt, "utf8").digest("hex");
+    console.log(JSON.stringify({
+      ok: true,
+      http_status: cdp.mainStatus || null,
+      out: path.resolve(cfg.out),
+      title: meta.title || "",
+      final_url: meta.final_url || ready.href || cfg.url,
+      canonical_url: meta.canonical_url || "",
+      dismissed_popups: meta.dismissed || 0,
+      highlighted_matches: meta.hlCount || 0,
+      clipped: Boolean(meta.clip),
+      target_found: meta.targetFound !== false,
+      target_usable: meta.targetUsable !== false,
+      ready_selector_found: meta.readySelectorFound !== false,
+      content_excerpt: contentExcerpt,
+      content_sha256: contentSha256,
+      content_hash_scope: meta.content_hash_scope || "excerpt_4000_chars",
+      warnings: meta.warnings || [],
+    }));
   } finally {
     try { proc.kill("SIGTERM"); } catch {}
     await fs.rm(userDir, { recursive: true, force: true }).catch(() => {});

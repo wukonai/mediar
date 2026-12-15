@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -337,6 +338,21 @@ def test_director_glue(tmp: Path):
     wrong = json.loads(json.dumps(scene))
     check("逐词时间对不上稿子就不采用", director._retime_scene_to_words(wrong, _words("今天天气不错我们出去走走看看风景吧"), offset_s=0.0, duration_s=12.0) is None)
 
+    # 跟练清单的子条目也有锚点：配音后跟到念到的时刻；没有逐词时间时按比例拉伸也要带着子条目
+    cq = TEXT.index("千问")
+    fit = {"id": "s03", "template_id": "FE_21_cinematic_vlog_coach", "duration_s": 8.0, "anchor_text": TEXT,
+           "props": {"workout_steps": [{"t0": 0.0, "t1": 8.0, "anchor": {"t0": {"scene": "start", "dt": 0.0}, "t1": {"scene": "end", "dt": 0.0}},
+                                        "title": "第一步", "tips": [{"text": "千问", "t0": 4.0, "anchor": {"t0": {"c": cq, "edge": "s", "dt": -0.16}}}]}]}}
+    fit_got = director._retime_scene_to_words(fit, words, offset_s=10.0, duration_s=12.0)
+    tip = fit["props"]["workout_steps"][0]["tips"][0]
+    check("配音后清单子条目跟到念到那个词的时刻", fit_got is not None and abs(tip["t0"] - (tab["times"][cq][0] - 0.16)) < 2e-3, f"{fit_got} {tip}")
+    fit2 = {"id": "s04", "template_id": "FE_21_cinematic_vlog_coach", "duration_s": 8.0,
+            "props": {"workout_steps": [{"t0": 0.0, "t1": 8.0, "title": "第一步", "tips": [{"text": "千问", "t0": 4.0}, "背挺直"]}]}}
+    director._rescale_hypit_scene_timings(fit2, 8.0, 12.0)
+    check("没有逐词时间按比例拉伸：子条目的时间跟着拉，字符串子条目不动",
+          abs(fit2["props"]["workout_steps"][0]["tips"][0]["t0"] - 6.0) < 1e-6 and fit2["props"]["workout_steps"][0]["tips"][1] == "背挺直",
+          json.dumps(fit2, ensure_ascii=False))
+
     # 网页证据：点名了网址的事件只贴那个网址的截图
     import studio.research.web_evidence as we
 
@@ -497,6 +513,224 @@ def test_segments_cut_by_frames(tmp: Path):
     check("真口播分段：每段正好是计划的帧数（182 / 104 / 14）", counts_r == [182, 104, 14], str(counts_r))
 
 
+def test_screen_zoom(tmp: Path):
+    """录屏教程的放大：落点来自录屏里真在变的那一块，整页在变或没变就不放大，多个事件各放各的。"""
+    from studio.engines import footage_edit, screen_focus
+
+    if not HAVE_FFMPEG:
+        return skip("录屏放大找落点", "没有 ffmpeg")
+    w, h, cx, cy = 640, 360, 0.75, 0.30
+    box = 96
+    bx, by = int(w * cx - box / 2), int(h * cy - box / 2)
+    # 深灰底，1–3.5 秒右上角一块在闪（像输入框里的光标和字），其余时间纹丝不动
+    page = tmp / "screen_page.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=0x202020:size={w}x{h}:rate=30:duration=5",
+        "-vf", f"drawbox=x={bx}:y={by}:w={box}:h={box}:color=white:t=fill:enable='between(t,1,3.5)*lt(mod(t,0.3),0.15)'",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(page)]), check=True)
+    hit = screen_focus.activity_focus(page, 0.8, 3.0, width=w, height=h)
+    check("录屏里一小块在变：落点在那一块的中心", bool(hit) and abs(hit["x"] - cx) < 0.06 and abs(hit["y"] - cy) < 0.08, str(hit))
+    check("录屏纹丝不动的一段：不给落点（不放大）", screen_focus.activity_focus(page, 3.8, 4.9, width=w, height=h) is None)
+
+    flip = tmp / "screen_flip.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=0x202020:size={w}x{h}:rate=30:duration=5",
+        "-vf", "drawbox=x=0:y=0:w=640:h=360:color=white:t=fill:enable='gte(t,2)'",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(flip)]), check=True)
+    check("整页换了：不给落点", screen_focus.activity_focus(flip, 1.0, 3.0, width=w, height=h) is None)
+
+    events = [
+        {"t0": 1.0, "t1": 2.4, "label": "输入关键词"},
+        {"t0": 2.6, "t1": 3.4, "label": "点这里", "x": 0.2, "y": 0.6, "scale": 1.4},
+        {"t0": 3.8, "t1": 4.8, "label": "没动的一句"},
+    ]
+    plan = footage_edit._plan_screen_zooms(page, events, 5.0, width=w, height=h)
+    check("放大计划：没动的那句不放，放的各自带落点和倍率", len(plan) == 2 and events[2].get("zoomed") is None and events[0].get("zoomed") is True,
+          json.dumps(plan, ensure_ascii=False))
+    check("放大计划：自己带了位置的按它放，没带的按录屏找的落点放，两个之间留出缩回去的时间",
+          abs(plan[1]["x"] - 0.2) < 1e-6 and plan[1]["scale"] == 1.4 and plan[0]["x"] > 0.6 and plan[0]["t1"] <= plan[1]["t0"] - 0.1 + 1e-9,
+          json.dumps(plan, ensure_ascii=False))
+    crowded = [{"t0": 1.0, "t1": 3.0, "x": 0.3, "y": 0.4}, {"t0": 1.5, "t1": 2.5, "x": 0.7, "y": 0.4}]
+    plan2 = footage_edit._plan_screen_zooms(page, crowded, 5.0, width=w, height=h)
+    check("放大计划：时间叠在一起的事件不叠加（前一个来不及放就让给后一个）",
+          len(plan2) == 1 and abs(plan2[0]["x"] - 0.7) < 1e-6, json.dumps(plan2, ensure_ascii=False))
+
+    sc = {"id": "z01", "duration_s": 5.0, "props": {"src_media": str(page), "zoom_events": [{"t0": 1.0, "t1": 3.0, "label": "输入关键词"}]}}
+    work = tmp / "fe17_zoom"
+    work.mkdir()
+    out, props = footage_edit._render_fe_17_screen_demo_zoom(sc, work, width=w, height=h, fps=30, grade_id="none")
+    ev0 = (props.get("zoom_events") or [{}])[0]
+    base, zoomed_mean = _mean_luma(page, 46, (0, 0, w, h)), _mean_luma(out, 46, (0, 0, w, h))
+    still = _mean_luma(out, 5, (0, 0, w, h)), _mean_luma(page, 5, (0, 0, w, h))
+    # 闪的那块占画面 4%，放大 1.6 倍后占 10%：整幅的平均亮度从 41 升到 55 上下；放大前（第 5 帧）和原片一样
+    check("录屏放大后：事件里写回倍率和落点，闪的那块变大，放大前后的画面不变",
+          bool(ev0.get("zoomed")) and ev0.get("scale") == 1.6 and zoomed_mean - base > 8 and abs(still[0] - still[1]) < 1.5 and _frame_count(out) == 150,
+          f"事件 {ev0} 放大 {zoomed_mean} 原片 {base} 放大前 {still} 帧数 {_frame_count(out)}")
+
+
+def test_clip_black_guard(tmp: Path):
+    """电影片段里片中的黑场：落进要用的那一段就把起点挪到黑场之后；挪不开（片子不够长）就不动。"""
+    from studio.engines import clip_guard, footage_edit
+
+    if not HAVE_FFMPEG:
+        return skip("电影片段黑场", "没有 ffmpeg")
+    w, h = 320, 180
+    clip = tmp / "film_with_fade.mp4"
+    # 3 秒黄 → 2 秒全黑（片中的淡出黑场）→ 6 秒绿，共 11 秒
+    ffmpeg_compat.run(ffmpeg_compat.fix([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", f"color=c=yellow:size={w}x{h}:rate=30:duration=3",
+        "-f", "lavfi", "-i", f"color=c=black:size={w}x{h}:rate=30:duration=2",
+        "-f", "lavfi", "-i", f"color=c=green:size={w}x{h}:rate=30:duration=6",
+        "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)]), check=True)
+    runs = clip_guard.dark_runs(clip, 0.0, 11.0)
+    check("找到片中的黑场（约 3–5 秒）", len(runs) == 1 and abs(runs[0][0] - 3.0) < 0.2 and abs(runs[0][1] - 5.0) < 0.2, str(runs))
+    check("黑场之前的一段没有黑场", clip_guard.dark_runs(clip, 0.0, 2.8) == [])
+    st, skipped = clip_guard.clean_window_start(clip, 0.0, 4.0)
+    check("要用 0–4 秒碰到黑场：起点挪到黑场之后，新的这一段里没有黑场",
+          st >= 5.0 and bool(skipped) and clip_guard.dark_runs(clip, st, st + 4.0) == [], f"{st} {skipped}")
+    st2, sk2 = clip_guard.clean_window_start(clip, 0.0, 2.5)
+    check("要用的一段不碰黑场：起点不动", st2 == 0.0 and sk2 == [], f"{st2} {sk2}")
+    st3, sk3 = clip_guard.clean_window_start(clip, 0.0, 7.0)
+    check("挪过黑场后片子不够长：起点不动（交给逐帧检查如实报）", st3 == 0.0 and sk3 == [], f"{st3} {sk3}")
+
+    sc = {"id": "m01", "duration_s": 4.0, "props": {"clips": [str(clip)]}}
+    work = tmp / "fe16_black"
+    work.mkdir()
+    out, props = footage_edit._render_fe_16_cinema_letterbox_commentary(sc, work, width=w, height=h, fps=30, grade_id="none")
+    bar = int(round(h * 0.122 / 2) * 2)
+    rect = (0, bar, w, h - 2 * bar)
+    means = [_mean_luma(out, n, rect) for n in (3, 30, 60, 90, 117)]
+    check("拉片画面：整段里没有黑帧，记下了挪过的黑场",
+          min(means) > 30 and props.get("_clip_black_skipped") and _frame_count(out) == 120,
+          f"亮度 {means} 帧数 {_frame_count(out)} {props.get('_clip_black_skipped')}")
+
+
+def test_fe21_shot_plan(tmp: Path):
+    """生活流实拍：按规格里的镜头表换镜头（换镜头的帧号 = 时间取整到帧，各段用哪条素材照表来），总帧数不变；没有镜头表仍等距轮着用。"""
+    from studio.engines import footage_edit
+
+    if not HAVE_FFMPEG:
+        return skip("生活流镜头表", "没有 ffmpeg")
+    w, h = 320, 180
+    clips = []
+    for name, color in (("a", "0xDCDCDC"), ("b", "0x707070"), ("c", "0x282828")):
+        cp = tmp / f"life_{name}.mp4"
+        ffmpeg_compat.run(ffmpeg_compat.fix([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={color}:size={w}x{h}:rate=30:duration=12",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cp)]), check=True)
+        clips.append(cp)
+    rect = (0, 0, w, h)
+    plan = [{"t0": 0.0, "clip": str(clips[1])}, {"t0": 2.4, "clip": str(clips[0])}, {"t0": 6.1, "clip": str(clips[2])}]
+    sc = {"id": "l01", "duration_s": 9.0, "props": {"clips": [str(c) for c in clips], "shot_plan": plan}}
+    work = tmp / "fe21_plan"
+    work.mkdir()
+    out, _props = footage_edit._render_fe_21_cinematic_vlog_coach(sc, work, width=w, height=h, fps=30, grade_id="none")
+    lum = {n: _mean_luma(out, n, rect) for n in (10, 71, 72, 100, 182, 183, 260)}
+    # 2.4 秒 = 第 72 帧，6.1 秒 = 第 183 帧：前一帧还是上一个镜头
+    mid, bright, dark = (lambda v: 80 < v < 150), (lambda v: v > 200), (lambda v: v < 60)
+    ok = (mid(lum[10]) and mid(lum[71]) and bright(lum[72]) and bright(lum[100]) and bright(lum[182]) and dark(lum[183]) and dark(lum[260]))
+    check("镜头表：在 2.4 秒、6.1 秒的那一帧换镜头，各段用表里写的素材，总帧数 270",
+          ok and _frame_count(out) == 270, f"亮度 {lum} 帧数 {_frame_count(out)}")
+    sc2 = {"id": "l02", "duration_s": 9.0, "props": {"clips": [str(c) for c in clips]}}
+    work2 = tmp / "fe21_even"
+    work2.mkdir()
+    out2, _p2 = footage_edit._render_fe_21_cinematic_vlog_coach(sc2, work2, width=w, height=h, fps=30, grade_id="none")
+    check("没有镜头表（老规格）：照旧等距轮着用，总帧数不变", _frame_count(out2) == 270, f"帧数 {_frame_count(out2)}")
+    rows = footage_edit._fe21_plan_rows({"shot_plan": [{"t0": 0.0, "clip": "/x/a.mp4"}, {"t0": 0.05, "clip": "/x/b.mp4"}, {"t0": 3.0, "clip": "/nowhere.mp4"}]},
+                                        [(Path("/x/a.mp4"), 0.0), (Path("/x/b.mp4"), 0.0)], 6.0, 30)
+    check("镜头表里挨得太近的一刀（不到 3 帧）不要；认不出的素材接着上一条往下轮", rows == [(0, 90), (1, 90)], str(rows))
+
+
+def _box_clip(path: Path, w: int, h: int, x_expr: str, y_expr: str, box=(60, 100), dur: float = 4.0) -> None:
+    """深灰底、一块白方块按表达式在动（overlay 逐帧求值；drawbox 的位置只算一次，不会动）。"""
+    ffmpeg_compat.run(ffmpeg_compat.fix([
+        "ffmpeg", "-v", "error", "-y", "-filter_complex",
+        f"color=c=0x202020:s={w}x{h}:r=30:d={dur}[bg];color=c=white:s={box[0]}x{box[1]}:r=30:d={dur}[fg];"
+        f"[bg][fg]overlay=x='{x_expr}':y='{y_expr}':eval=frame,format=yuv420p",
+        "-t", str(dur), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)]), check=True)
+
+
+def test_subject_framing(tmp: Path):
+    from studio import clip_focus
+    from studio.engines import footage_edit
+    d = tmp / "subject"
+    d.mkdir()
+    right, left, mid = d / "right.mp4", d / "left.mp4", d / "mid.mp4"
+    _box_clip(right, 640, 360, "480+40*sin(t*3)", "120+30*cos(t*3)")
+    _box_clip(left, 640, 360, "80+40*sin(t*3)", "120+30*cos(t*3)")
+    _box_clip(mid, 640, 360, "290+40*sin(t*3)", "120+30*cos(t*3)")
+    low = d / "low.mp4"
+    _box_clip(low, 360, 640, "130+40*sin(t*3)", "420+30*cos(t*3)")
+    pan = d / "pan.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x360:r=30:d=6",
+                                         "-vf", "crop=640:360:'t*60':0,format=yuv420p", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(pan)]), check=True)
+    still = d / "still.png"
+    ffmpeg_compat.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360", "-frames:v", "1", str(still)], check=True)
+
+    r = clip_focus.find_subject(right, start_s=0.0, dur_s=3.0, out_aspect=9 / 16)
+    check("按主体取景：横屏素材放进竖屏，白块在右边动：找到右边（x 在 0.72–0.88）", bool(r and r["clear"] and r["axis"] == "x" and 0.72 <= r["x"] <= 0.88), str(r))
+    r = clip_focus.find_subject(left, start_s=0.0, dur_s=3.0, out_aspect=9 / 16)
+    check("按主体取景：白块在左边动：找到左边（x 在 0.1–0.25）", bool(r and r["clear"] and 0.1 <= r["x"] <= 0.25), str(r))
+    r = clip_focus.find_subject(mid, start_s=0.0, dur_s=3.0, out_aspect=9 / 16)
+    check("按主体取景：白块在正中动：取正中（没有为动而动）", bool(r and 0.45 <= r["x"] <= 0.55), str(r))
+    r = clip_focus.find_subject(pan, start_s=0.0, dur_s=3.0, out_aspect=9 / 16)
+    check("按主体取景：整幅画面都在平移（镜头在摇）：没把握，取正中", bool(r and not r["clear"] and r["x"] == 0.5), str(r))
+    r = clip_focus.find_subject(low, start_s=0.0, dur_s=3.0, out_aspect=16 / 9)
+    check("按主体取景：竖屏素材放进横屏，白块在下面动：沿竖向找到下面（y 在 0.6–0.85）", bool(r and r["clear"] and r["axis"] == "y" and 0.6 <= r["y"] <= 0.85), str(r))
+    check("按主体取景：比例本来就一样不分析（None）", clip_focus.find_subject(right, start_s=0.0, dur_s=3.0, out_aspect=16 / 9) is None)
+    check("按主体取景：静止的图片不猜主体（None）", clip_focus.find_subject(still, start_s=0.0, dur_s=3.0, out_aspect=9 / 16) is None)
+    check("按主体取景：入点在素材中段时按那一段分析（超出素材尾部取不到画面时 None，不抛错）",
+          clip_focus.find_subject(right, start_s=30.0, dur_s=3.0, out_aspect=9 / 16) is None)
+
+    def luma(video: Path, n: int) -> float:
+        return _mean_luma(video, n, (0, 0, 360, 640))
+
+    for tag, src in (("left", left), ("right", right)):
+        off, on = d / f"{tag}_off.mp4", d / f"{tag}_on.mp4"
+        for out, sf in ((off, False), (on, True)):
+            footage_edit._prepare_clean_clip(src, out, width=360, height=640, duration_s=3.0, start_s=0.0, fps=30, grade_id="none",
+                                             push_pct_per_s=0.6, vignette=False, exact_frames=90, subject_framing=sf)
+        lo = [luma(off, n) for n in (10, 45, 85)]
+        ln = [luma(on, n) for n in (10, 45, 85)]
+        check(f"按主体取景出片：白块在{'左' if tag == 'left' else '右'}边：开着时整段都看得到白块（含推到最后一帧），关着时被正中裁掉了",
+              all(v >= 38.0 for v in ln) and all(v <= 34.0 for v in lo), f"开={ln} 关={lo}")
+    keep = d / "mid_on.mp4"
+    base = d / "mid_off.mp4"
+    for out, sf in ((keep, True), (base, False)):
+        footage_edit._prepare_clean_clip(mid, out, width=360, height=640, duration_s=3.0, start_s=0.0, fps=30, grade_id="none",
+                                         push_pct_per_s=0.6, vignette=False, exact_frames=90, subject_framing=sf)
+    check("按主体取景出片：主体本来就在正中时出片和关着时一样（没有把握的不动）",
+          abs(luma(keep, 45) - luma(base, 45)) < 0.6 and _frame_count(keep) == _frame_count(base) == 90, f"{luma(keep, 45)} {luma(base, 45)}")
+
+
+def test_loop_crossfade(tmp: Path):
+    """素材比要用的这段短：从头再放时接缝叠化，不是硬跳；总帧数不变；够长的素材不动。"""
+    from studio.engines import footage_edit
+
+    if not HAVE_FFMPEG:
+        return skip("素材循环接缝", "没有 ffmpeg")
+    ramp = tmp / "ramp.mp4"  # 2 秒，亮度从 32 匀速升到 224：从头再放时硬接会在接缝那一帧跳 190 左右
+    ffmpeg_compat.run(ffmpeg_compat.fix([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=2",
+        "-vf", "geq=lum='32+192*T/2':cb=128:cr=128", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(ramp)]), check=True)
+
+    def lumas(path: Path) -> List[int]:
+        raw = subprocess.check_output(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"]))
+        return list(raw)
+
+    out = tmp / "loop_out.mp4"
+    footage_edit._prepare_clean_clip(ramp, out, width=160, height=90, duration_s=5.0, fps=30, grade_id="none", push_pct_per_s=0.0, vignette=False)
+    v = lumas(out)
+    jump = max(abs(a - b) for a, b in zip(v, v[1:]))
+    check("素材只有 2 秒、要放 5 秒：接缝处相邻两帧的亮度差 < 40（硬接是 190 左右），总帧数 150",
+          len(v) == 150 and jump < 40, f"帧数 {len(v)} 最大相邻帧亮度差 {jump}")
+    out2 = tmp / "loop_out2.mp4"
+    footage_edit._prepare_clean_clip(ramp, out2, width=160, height=90, duration_s=1.5, fps=30, grade_id="none", push_pct_per_s=0.0, vignette=False)
+    check("素材够长时不加工（不生成加长版）", len(lumas(out2)) == 45 and not (tmp / "loop_out2_looped.mp4").exists(), "")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="mediar_anchor_test_"))
     try:
@@ -508,6 +742,11 @@ def main() -> int:
         test_director_glue(tmp)
         test_vertical_shell_modes(tmp)
         test_segments_cut_by_frames(tmp)
+        test_screen_zoom(tmp)
+        test_clip_black_guard(tmp)
+        test_fe21_shot_plan(tmp)
+        test_subject_framing(tmp)
+        test_loop_crossfade(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(_HOME, ignore_errors=True)

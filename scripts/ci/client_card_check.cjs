@@ -11,7 +11,8 @@
 // 右栏页和引导一步的结果里：reserved 是灰着的预留按钮（data-mediar-reserved），requests 是往设置表单里写的（setupRequest 等）。
 // 右栏页的 c.videoPicker 给了时（字符串或 null）假装在桌面壳里：页面上有 __MEDIAR_VIDEO_PICKER__，pick() 返回它，结果的 picks 是按了几次。
 // 输出同样长度的数组，每项 {text: 卡片上所有的字, links: [{href, target, rel, data}], sent: [按卡片上的按钮替创作者发的话]}
-// （带 data-mediar-install 的按钮会被按一下；c.noInput 为真时不给卡片 inputActions，看没有输入框时画不画按钮）。jarvis_account_e2e.py 用它核对
+// （带 data-mediar-install 的按钮会被按一下；需求访谈的选项按钮（data-mediar-interview-option）按 c.click 里列的键按一下，
+// 结果的 options 是画出来的选项键；c.noInput 为真时不给卡片 inputActions，看没有输入框时画不画按钮）。jarvis_account_e2e.py 用它核对
 // 「连接账号」卡片上有网址按钮和验证码、收费工具被拒时写的是该怎么办；three_forms_e2e.py 用它核对设置页。
 'use strict'
 const fs = require('fs')
@@ -86,6 +87,9 @@ function render(node, out) {
   if (node.type === 'button' && node.props['data-mediar-onboarding-action']) {
     out.buttons.push({ step: node.props['data-mediar-onboarding-action'], disabled: !!node.props.disabled, onClick: node.props.onClick })
   }
+  if (node.type === 'button' && node.props['data-mediar-interview-option']) {
+    out.buttons.push({ option: node.props['data-mediar-interview-option'], disabled: !!node.props.disabled, onClick: node.props.onClick })
+  }
   if (node.type === 'button' && node.props['data-mediar-install']) {
     out.buttons.push({ install: node.props['data-mediar-install'], onClick: node.props.onClick })
   }
@@ -158,6 +162,8 @@ const result = cases.map(c => {
   const inputActions = c.noInput ? undefined : { setDraft: t => { draft = t }, submit: () => { sent.push(draft) } }
   render(View({ toolName: key, phase: 'result', block, args: c.args || {}, input: c.args || {}, inputActions }), out)
   for (const b of out.buttons) if (b.install && b.onClick) b.onClick()
-  return { text: out.text.join(' '), links: out.links, installButtons: out.buttons.filter(b => b.install).map(b => b.install), sent }
+  for (const b of out.buttons) if (b.option && (c.click || []).includes(b.option) && !b.disabled && b.onClick) b.onClick()
+  return { text: out.text.join(' '), links: out.links, installButtons: out.buttons.filter(b => b.install).map(b => b.install), sent,
+    options: out.buttons.filter(b => b.option).map(b => ({ key: b.option, disabled: b.disabled })) }
 })
 process.stdout.write(JSON.stringify(result, null, 1) + '\n')

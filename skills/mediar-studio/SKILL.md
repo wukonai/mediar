@@ -7,8 +7,9 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 
 > **用户自带素材**：创作者拖进了视频、录音、文案文件或素材文件夹时，先读技能 `mediar-footage-edit`，第一步调 `prepare_user_footage`。
 
-## 零、三条红线
+## 零、红线
 
+0. **先访谈再动手**：做新片子先 `interview(action="start", request=创作者的原话, …)`，一次一道题（三个具体选项 + 「其他：自己说」），开工前这一段确认了才规划；规划完、出片后、写完稿子都还要问（细则读技能 `mediar-interview`）。`plan_video` / `render_engine_a` / `render_engine_s` 没确认对应阶段时返回 `[interview_required]` 和该问的那道题：把题问创作者，不要绕过。
 1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。当前生产通道走 `check_script` → `plan_video(engine="engine_a"|"engine_s")` → `configure_brand` → `render_engine_a` / `render_engine_s`（`FE_12–FE_21` / `create_video` 已临时关闭，质量优化后再开放）。
 2. **画面跟着口播走，不拿无关素材凑**：画面要的是和这句口播对得上的证据（官网截图、真实数据图、实物照片、录屏、口播视频本身）。缺证据时看 `plan_video` 返回的 `asset_requests` 去找创作者要，或用 `capture_web_evidence` 截官网，不要拿风景、空镜、讲座片段充数。AI 生成的示意图只画比喻、概念和道具（见第四节），不能顶替证据。
 3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`render_engine_s` / `render_engine_a` / `review_video` 返回的审片总览图要看一遍再交付。
@@ -16,17 +17,21 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 
 ## 一、流程
 
-1. **体检口播稿（`check_script`）**：去 AI 味、开头钩子、中段钩子间隔、六平台合规。要改的先和创作者对一遍。
+> **选题和复盘**：创作者还没定讲什么、问「这个题能不能做」，或者发完片带着后台的数回来，先读技能 `mediar-growth`（`check_topic` 核选题卡、`publish_ledger` 记数、`review_performance` 复盘）。上期复盘定下来要改的那件事会出现在访谈的确认题里，这一期照着改。
+
+0. **需求访谈（`interview`）**：开工前问清主题、平台、时长、观众、调性、画面、声音（说清了的、上次选过的不再问），确认后 `plan_video` 带上 `interview_id`，访谈定的东西自动带进去。稿子是你写的，写完用 `stage="script"` 问一遍。
+1. **体检口播稿（`check_script`）**：去 AI 味、开头 15 秒（接不接得上标题、有没有数字或「你」、是不是念名单，见 `stats.opening.rows`）、中段钩子间隔、六平台合规。标题定了就把 `titles` 带上（选题库里定了卡的会自动用）。要改的先和创作者对一遍。
 2. **规划（`plan_video`）**：
    - 传 `prompt`（创作者的原话，只用来选风格，不上屏）、`script`（口播稿原文）、`title`（要上屏的标题，不给就不上）、`media_inputs`（素材，见下表）。
    - 风格：创作者点名要某种风格时，先 `list_creator_presets_96(query=...)` 查到 `preset_id`，当 `creator_id` 传；没点名就让 `plan_video` 按素材形态和稿子自己选（结果里 `style_preset_96.why_selected` 写着为什么）。
    - 口播的时间：给 `words`（逐词时间）或 `srt`；都没有时本机用语音识别转写口播（要装「拆参考视频」扩展 research，文件不上传）。没装或转不了时 `warnings` 里写着原因和怎么装，时间按字数估；不想转写写 `media_inputs.transcribe=false`。
    - 没有口播稿、也转写不出来时返回 `needs_script=true`：向创作者要稿子，不要自己编内容。
-3. **看节拍表与模板清单（`beat_sheet`）**：默认走引擎 A（45 套全模态模板，输出 `engine_a_spec.json`），也可显式指定 `engine="engine_s"`（40 个意图组件，输出 `engine_s_spec.json`）。`FE_12–FE_21` 原语通道（`create_video` / `preview_video_frames` / `rerender_scene`）当前临时关闭，质量优化后再开放。
-4. **品牌确认与出片（`configure_brand` → `render_engine_a` / `render_engine_s`）**：先调 `configure_brand(action="get")`；确认品牌配色与 Slogan 后，配合 `case_dir` 调 `render_engine_a` 或 `render_engine_s` 产出 1080p 双画幅 MP4、可编辑 `.fcproj`、全栈 QA 报告和审片总览图。
-5. **验收和小改**：看审片总览图；引擎 S 增量微调可复用已渲舞台（`reuse_stages=True`），需要重写文稿或换构图结构时调整规格后重渲。
+3. **看节拍表、问「规划后」（`beat_sheet` + 结果里的 `interview`）**：规划结果里的 `interview` 是规划后这一段的题（缺的素材怎么补、品牌没配过时的主色 / 身份句 / 片尾、按不按这份规划出片），问完确认了才能出片。默认走引擎 A（45 套全模态模板，输出 `engine_a_spec.json`），也可显式指定 `engine="engine_s"`（40 个意图组件，输出 `engine_s_spec.json`）。`FE_12–FE_21` 原语通道（`create_video` / `preview_video_frames` / `rerender_scene`）当前临时关闭，质量优化后再开放。
+4. **品牌确认与出片（`configure_brand` → `render_engine_a` / `render_engine_s`）**：品牌在访谈「规划后」那一段问过就已经存好；没问过先调 `configure_brand(action="get")`；确认品牌配色与 Slogan 后，配合 `case_dir` 调 `render_engine_a` 或 `render_engine_s` 产出 1080p 双画幅 MP4、可编辑 `.fcproj`、全栈 QA 报告和审片总览图。
+5. **验收和小改**：看审片总览图，再问结果里 `interview` 那道「这一版怎么样」；引擎 S 增量微调可复用已渲舞台（`reuse_stages=True`），需要重写文稿或换构图结构时调整规格后重渲。
 6. **封面（`create_cover` / `check_cover`）**：8–12 字有冲突感的主标题，多比例出图，上线前 `check_cover`。
 7. **发布包（`create_publish_pack`）**：3 个候选标题（第一个是主标题）、简介、5–8 个标签，生成工作区 `publish/` 下的「发布包.md」。先修完 `fails` 再重跑；`warns` 里写「以后台为准」的提醒创作者自己核对。只出文字，不登录、不上传、不代发。
+8. **发了记一笔（`publish_ledger`）**：创作者说发了，`publish_ledger(action="log", …)` 记进账本，告诉他 24 小时、72 小时、7 天各读一次后台的数回来复盘（技能 `mediar-growth`）。
 
 ## 二、`media_inputs`
 
@@ -38,8 +43,8 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 | `evidence_urls` | 官网网址，出片时在本机截图 |
 | `screen_recording` | 录屏 |
 | `speaker_a_media` / `speaker_b_media` | 双人对谈的两路机位 |
-| `compare_media_a` / `compare_media_b` | 两个产品对比 |
-| `archival_clips` / `broll_clips` | 和口播对得上的片段 |
+| `compare_media_a` / `compare_media_b` | 两个产品对比；两边叫什么写 `compare_a_name` / `compare_b_name`（不写时从提示词「甲和乙」里读，读不出来画面不写标签、规划结果里提醒） |
+| `archival_clips` / `broll_clips` | 和口播对得上的片段：路径，或 `{path, about: 这条拍的是什么（几个关键词）}`。生活流（跟练 / 手作 / 旅行纪录）按口播的句子换镜头，每个镜头用哪条素材就看 `about` 和这句话对不对得上；一句话里念到另一条素材的关键词（`about` 里两个字以上的词）就在这个词上换镜头，所以 `about` 要写口播里真会说出来的词；不写就轮着用，规划结果会提醒 `clips_undescribed`。素材比用到的那段短时，从头再放的接缝做叠化。素材和画幅比例不同（横屏素材放竖屏）时，镜头稳、动的东西集中在一处就按它取景，否则取正中；规格里写 `subject_framing: false` 一律取正中 |
 | `words` / `srt` | 口播的逐词时间或字幕；不给时找声音文件旁边同名的 `.words.json` / `.srt` |
 | `transcribe` | `false` 时不转写 |
 | `illustrations` | 示意图：`generate_illustrations` 结果里的 `illustrations` 原样放进来（`{img, subject, at}`），念到 `at` 时出 |

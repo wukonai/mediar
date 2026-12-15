@@ -77,6 +77,9 @@ from studio.publish.pack import build_pack as studio_build_publish_pack  # noqa:
 from studio.runtime import runtime_doctor as studio_runtime_doctor  # noqa: E402
 from studio import workspace as studio_workspace  # noqa: E402
 from studio import illustrations as studio_illustrations  # noqa: E402
+from studio import interview as studio_interview  # noqa: E402
+from studio import ledger as studio_ledger, topics as studio_topics  # noqa: E402
+from studio.brain_client import diagnose_performance as studio_diagnose_performance, topic_card as studio_topic_card  # noqa: E402
 from studio import components as studio_components, installer as studio_installer  # noqa: E402
 from studio import mcp_clients as studio_mcp_clients, updater as studio_updater  # noqa: E402
 
@@ -311,6 +314,7 @@ class Skills:
         self._studio_only = fc is None and not (project or bridge or launch)
         self._bridge_addr, self._launch_app_arg = bridge, launch
         self._launch_project = None   # 第一次起桌面版时直接让它打开的工程（不先露出演示工程）
+        self._interview_id = None   # 这次会话正在进行的需求访谈（studio/interview.py）
 
         def connect():
             if not self.bridge:
@@ -3512,7 +3516,9 @@ class Skills:
         except OSError:   # 写不下不影响技能
             pass
 
-    STUDIO_TOOLS = ("create_cover", "check_script", "dissect_reference_video", "create_publish_pack")
+    STUDIO_TOOLS = ("create_cover", "check_script", "dissect_reference_video", "create_publish_pack",
+                    "topic_cards", "check_topic", "publish_ledger", "review_performance")
+    GROWTH_TOOLS = ("topic_cards", "check_topic", "publish_ledger", "review_performance")
     EXTENSION_TOOLS = ("mediar_runtime", "mediar_status", "dissect_reference_video")   # 调完重写 studio.json 里的扩展状态
 
     def _studio_path(self):
@@ -3550,16 +3556,39 @@ class Skills:
         doc["extensions"], doc["extensions_at"] = rows, time.time()
         self._save_studio(doc)
 
+    def write_growth(self):
+        """右栏「找选题」「数据复盘」两节重算一次。「该读数了」是按现在的时间算的，所以 MCP 起来时、开访谈时也算，不只在调那四个工具
+        以后。选题库和账本都还没有文件时不写（右栏照旧不显示这两段）；算不出来留着上一次的"""
+        if not self.log_dir:
+            return
+        try:
+            if not (studio_topics._path().exists() or studio_ledger._path().exists()):
+                return
+            doc = self._studio_doc()
+            doc["topics"], doc["review"] = self._growth_panel(time.time())
+        except Exception:   # noqa: BLE001  右栏只是显示：不让它带倒别的
+            return
+        self._save_studio(doc)
+
     def write_studio(self, tool, args, res):
         """右栏「mediar 工具」读的最近一次封面、查稿、拆参考视频结果（开发文档 S-9）：<记录目录>/studio.json。只记路径、条数和每条的
         码、说明、怎么改；不记整篇稿子（只留开头 40 个字认得出是哪一篇）。写不下不影响工具本身"""
         if self.log_dir and tool in self.EXTENSION_TOOLS:
             self.write_extensions()
+        if tool == "interview" and isinstance(args, dict) and str(args.get("action") or "").strip().lower() == "start":
+            self.write_growth()   # 新开一期：右栏的「该读数了」按现在重算
         if not self.log_dir or tool not in self.STUDIO_TOOLS or not isinstance(res, dict):
             return
         doc = self._studio_doc()
         now = time.time()
         a = args if isinstance(args, dict) else {}
+        if tool in self.GROWTH_TOOLS:
+            try:
+                doc["topics"], doc["review"] = self._growth_panel(now)
+            except Exception:   # noqa: BLE001  右栏只是显示：算不出来就留着上一次的，不让工具跟着报错
+                return
+            self._save_studio(doc)
+            return
         if tool == "dissect_reference_video":
             if not res.get("ok"):
                 return
@@ -3596,6 +3625,30 @@ class Skills:
                                           for f in (comp.get("findings") or []) if isinstance(f, dict)][:30],
                              "summary": comp.get("summary")}
         self._save_studio(doc)
+
+    def _growth_panel(self, now):
+        """右栏「找选题」「数据复盘」两节显示的东西：选题库里几张、定了哪张、最近几张；账本里几条、该读数的、最近一次复盘和
+        定下来要改的那件事。都从本机的选题库和账本现算，不联网"""
+        T, L = studio_topics, studio_ledger
+        pick = T.current_pick()
+        topics = {"at": now, "counts": T.counts(), "picked": T.brief(pick) if pick else None,
+                  "recent": [{k: b.get(k) for k in ("id", "status", "status_name", "one_thing", "total", "max", "passed", "series")}
+                             for b in (T.brief(c) for c in T.list_cards(limit=5))]}
+        works = L.list_works(limit=5)
+        last = None
+        for w in works:
+            d = (w.get("diagnoses") or [None])[-1]
+            if isinstance(d, dict):
+                last = {"work_id": w.get("id"), "title": str(w.get("title") or "")[:60], "window": d.get("window"),
+                        "thin": bool(d.get("thin")), "verdict": d.get("verdict") or "", "weakest": d.get("weakest"), "metric": d.get("metric"),
+                        "say": str(d.get("say") or "")[:300], "at": d.get("at")}
+                break
+        summ = L.summary()
+        review = {"at": now, "works": summ["works"], "with_data": summ["with_data"], "due": L.due()[:3], "last": last,
+                  "next_change": L.last_review(), "lines": summ["lines"][:3],
+                  "recent": [{k: b.get(k) for k in ("id", "title", "platform", "latest_window", "plays", "new_followers", "weakest")}
+                             for b in (L.brief(w) for w in works)]}
+        return topics, review
 
     def history(self):
         """技能历史（从 1 数，带当时的调用参数；元素写成 clip:片段号，拆、删以后也认得出）、能重做的技能、引擎历史"""
@@ -4454,7 +4507,8 @@ class Skills:
     def list_creator_presets_96(self, vertical=None, platform=None, query=None, limit=96):
         return studio_list_presets_96(vertical=vertical, platform=platform, query=query, limit=int(limit or 96))
 
-    def capture_web_evidence(self, url, out_path=None, selector=None, highlight_text=None, dismiss_popups=True, return_image=True):
+    def capture_web_evidence(self, url, out_path=None, selector=None, highlight_text=None, dismiss_popups=True,
+                             return_image=True, ready_selector=None, timeout_ms=45000):
         dest = Path(out_path) if out_path else (_default_out_dir("media", "web_evidence") / "web_evidence.png")
         res = studio_capture_web_evidence(
             url,
@@ -4462,14 +4516,32 @@ class Skills:
             selector=selector,
             highlight_text=highlight_text,
             dismiss_popups=bool(dismiss_popups),
+            ready_selector=ready_selector,
+            timeout_ms=int(timeout_ms or 45000),
         )
         if return_image and res.get("ok") and res.get("out_path"):
             res["_image"] = res["out_path"]
         return res
 
     def plan_video(self, prompt, platform=None, duration_s=None, script=None, creator_id=None, preview_s=None, media_inputs=None,
-                   title=None, cues=None, cue_mode=None, playbook_id=None, multi_scene=None, engine=None, out_dir=None, spec_path=None):
-        return studio_plan_video(
+                   title=None, cues=None, cue_mode=None, playbook_id=None, multi_scene=None, engine=None, out_dir=None, spec_path=None,
+                   interview_id=None):
+        iv = self._iv_for(interview_id)
+        if studio_interview.gates_enabled():
+            if iv is None or iv.get("status") == "done":
+                iv, _grow = self._iv_start(prompt, script=script, media_inputs=media_inputs, platform=platform, duration_s=duration_s)
+            if not studio_interview.stage_confirmed(iv, "brief"):
+                if iv.get("current_stage") != "brief":
+                    studio_interview.open_stage(iv, "brief")
+                return studio_interview.required_payload(iv, "brief", "plan_video")
+        brief = (((iv or {}).get("stages") or {}).get("brief") or {}).get("brief") or {}
+        if engine in (None, "", "auto") and brief.get("engine"):
+            engine = brief["engine"]
+        platform = platform or brief.get("platform")
+        duration_s = duration_s or brief.get("duration_s")
+        if brief.get("prompt_note"):
+            prompt = f"{prompt}（和创作者确认过：{brief['prompt_note']}）"
+        res = studio_plan_video(
             prompt,
             platform=platform,
             duration_s=duration_s,
@@ -4486,15 +4558,435 @@ class Skills:
             out_dir=out_dir,
             spec_path=spec_path,
         )
+        if iv is not None and isinstance(res, dict) and res.get("ok", True) is not False:
+            res["interview_id"] = iv["id"]
+            if brief:
+                res["brief"] = brief
+            if not res.get("needs_script"):
+                studio_interview.open_stage(iv, "plan", self._plan_context(res, engine), reset=True)
+                for d in (out_dir, Path(spec_path).parent if spec_path else None):
+                    if d:
+                        studio_interview.bind_case_dir(iv, d)
+                res["interview"] = studio_interview.present(iv)
+                res["next_step_hint"] = (str(res.get("next_step_hint") or "")
+                                         + " 【出片前先确认】把 interview.say 这道题问创作者（规划后这一段：缺的素材、品牌、按不按这份规划出片），"
+                                         "确认了再出片，出片时带上 interview_id。")
+        return res
 
-    def check_script(self, script_text, minutes=None, pace="A", platforms=None, check_compliance=True):
-        return studio_check_script(
+    @staticmethod
+    def _plan_context(res, engine):
+        """规划结果里给创作者看的几行：几句口播、几处画面、缺哪些素材（访谈「规划后」那一段的确认题会列出来）。"""
+        sheet = res.get("beat_sheet") if isinstance(res.get("beat_sheet"), dict) else {}
+        beats = sheet.get("beats") or []
+        n_vis = sum(1 for b in beats for v in (b.get("visuals") or []) if isinstance(v, dict) and not v.get("dropped"))
+        reqs = [r for r in (res.get("asset_requests") or sheet.get("asset_requests") or [])
+                if isinstance(r, dict) and r.get("kind") != "illustration"]
+        eng = res.get("engine") or engine or res.get("primitive") or ""
+        summary = [f"规划：{len(beats)} 句口播、{n_vis} 处画面" + (f"，出片引擎 {eng}" if eng else "")]
+        if res.get("preview_hint"):
+            summary.append(str(res["preview_hint"])[:80])
+        return {"summary": summary,
+                "asset_requests": [f"「{str(r.get('at') or '')[:12]}」配{r.get('want') or r.get('subject') or '素材'}" for r in reqs[:6]]}
+
+    def _iv_for(self, interview_id=None, case_dir=None):
+        """找这次要用的访谈：给了编号用编号；出片时按案例目录找规划它的那次；都没有用这次会话正在进行的。"""
+        try:
+            if interview_id:
+                iv = studio_interview.load(interview_id)
+                self._interview_id = iv["id"]
+                return iv
+            if case_dir:
+                iv = studio_interview.find_by_case_dir(case_dir)
+                if iv:
+                    return iv
+            return studio_interview.load(self._interview_id) if self._interview_id else None
+        except studio_interview.InterviewError as e:
+            if interview_id:
+                raise SkillError(str(e))
+            return None
+
+    def _render_gate(self, case_dir, interview_id, tool, spec_file):
+        """出片前：「规划后」这一段（素材、品牌、按不按这份规划出片）创作者确认过才出。返回 (拦下时的返回, 访谈)。"""
+        iv = self._iv_for(interview_id, case_dir=case_dir)
+        if not studio_interview.gates_enabled():
+            return None, iv
+        if iv is None:
+            iv = studio_interview.start("", stage="plan")
+            studio_interview.open_stage(iv, "plan", {"summary": [f"按案例目录里的 {spec_file} 出片：{case_dir}"]})
+        studio_interview.bind_case_dir(iv, case_dir)
+        self._interview_id = iv["id"]
+        if not studio_interview.stage_confirmed(iv, "plan"):
+            if iv.get("current_stage") != "plan":
+                studio_interview.open_stage(iv, "plan")
+            return studio_interview.required_payload(iv, "plan", tool), iv
+        studio_interview.save(iv)
+        return None, iv
+
+    def _after_render(self, res, iv, ratios):
+        """出完片打开「出片后」这一段：问创作者这一版怎么样（不拦，答了才知道接着做什么）。"""
+        if iv is None or not isinstance(res, dict) or res.get("ok") is False:
+            return res
+        studio_interview.open_stage(iv, "review", {"summary": [f"出了 {'、'.join(ratios)} 的成片，审片总览图在结果里"]}, reset=True)
+        iv["status"] = "open"
+        res["interview_id"] = iv["id"]
+        res["interview"] = studio_interview.present(iv)
+        return res
+
+    def interview(self, action="status", interview_id=None, request=None, script=None, media_inputs=None, platform=None,
+                  duration_s=None, choice=None, text=None, fields=None, question=None, options=None, recommended=None,
+                  why=None, slot=None, stage=None, custom=None, context=None, question_id=None):
+        act = str(action or "status").strip().lower()
+        I = studio_interview
+        try:
+            if act == "start":
+                iv, grow = self._iv_start(request or "", script=script, media_inputs=media_inputs, platform=platform,
+                                          duration_s=duration_s, stage=stage or "brief", context=context)
+                res = I.present(iv)
+                if grow.get("topic"):
+                    used = (iv.get("slots") or {}).get("topic", {}).get("from") == "topic_card"
+                    grow["topic_note"] = ("创作者这次没说讲什么，主题按选题库里定的这张走（确认题里列着）" if used else
+                                          "选题库里定了要做的是这张；创作者这次说的要是另一件事，以他说的为准")
+                prefs = I.load_preferences()
+                res["remembered"] = {
+                    "preferences": {k: (v.get("text") or v.get("label")) for k, v in (prefs.get("slots") or {}).items() if isinstance(v, dict)},
+                    "remarks": [r.get("text") for r in (prefs.get("remarks") or [])[-6:]],
+                } | grow
+                if grow.get("due"):
+                    res["remembered"]["due_note"] = "这几条片到了该读数的时间：开工前先问创作者要后台的数，publish_ledger(action=\"snapshot\") 记上再 review_performance"
+                if grow.get("warning"):
+                    res["warning"] = grow["warning"]
+                return res
+            if act in ("preferences", "forget"):
+                prefs = I.load_preferences()
+                if act == "forget":
+                    if slot:
+                        prefs["slots"].pop(str(slot), None)
+                    else:
+                        prefs = {"slots": {}, "remarks": []}
+                    I._save_preferences(prefs)
+                return {"ok": True, "path": str(I._home() / "preferences.json"), **prefs}
+            iv = self._iv_for(interview_id)
+            if iv is None:
+                if act == "status":
+                    return {"ok": True, "active": False,
+                            "next": "现在没有进行中的访谈：做新片子先调 interview(action=\"start\", request=创作者的原话)"}
+                raise SkillError("没有进行中的访谈：先调 interview(action=\"start\", request=创作者的原话)")
+            self._interview_id = iv["id"]
+            if act in ("answer", "use_recommended"):
+                res = (I.answer(iv, question_id=question_id or None, choice=choice, text=text, fields=fields) if act == "answer"
+                       else I.use_recommended(iv))
+                if isinstance(res, dict) and res.get("followup_slot") == "topic_pick":
+                    res["next"] = (str(res.get("next") or "") + " 候选先从选题库里过线的卡里挑（topic_cards(action=\"list\")）；"
+                                   "不够三个就调 check_topic() 看规矩、现出现核，只把过线的当选项。").strip()
+                return res
+            if act == "ask":
+                return I.ask(iv, question=question, options=options, recommended=recommended, why=why or "", slot=slot,
+                             stage=stage, custom=custom or "")
+            if act == "stage":
+                if not stage:
+                    raise SkillError("action=stage 要带 stage：brief / script / plan / review / publish")
+                again = I.stage_confirmed(iv, stage)
+                I.open_stage(iv, stage, context if isinstance(context, dict) else None, reset=again)
+                return I.present(iv)
+            if act == "status":
+                return I.present(iv)
+            raise SkillError(f"interview 没有 action={action!r}：可选 start / answer / ask / stage / status / use_recommended / preferences / forget")
+        except I.InterviewError as e:
+            raise SkillError(str(e))
+
+    def check_script(self, script_text, minutes=None, pace="A", platforms=None, check_compliance=True, titles=None,
+                     cover_lines=None, names=None, topic_id=None):
+        """titles / cover_lines 不给时用 topic_id 那张选题卡的（再没有就用选题库里定了要做的那张）：开头接不接得上标题要对着标题查"""
+        used = None
+        as_text = lambda v: [str(x.get("text") if isinstance(x, dict) else x or "").strip()   # noqa: E731
+                             for x in ([v] if isinstance(v, (str, dict)) else (v if isinstance(v, (list, tuple)) else []))]
+        titles = [t for t in as_text(titles) if t]
+        cover_lines = [t for t in as_text(cover_lines) if t]
+        if not titles:
+            try:
+                card = studio_topics.get(topic_id) if topic_id else studio_topics.current_pick()
+            except studio_topics.TopicError as e:
+                raise SkillError(str(e))
+            if card:
+                titles = [t.get("text") for t in (card.get("titles") or []) if isinstance(t, dict) and t.get("text")]
+                cover_lines = cover_lines or card.get("cover_lines") or None
+                used = {"topic_id": card.get("id"), "one_thing": card.get("one_thing")} if titles else None
+        res = studio_check_script(
             script_text,
             minutes=minutes,
             pace=pace,
             check_compliance=bool(check_compliance),
             platforms=platforms,
+            titles=titles or None,
+            cover_lines=cover_lines or None,
+            names=names or None,
         )
+        if isinstance(res, dict) and used:
+            res["titles_from"] = used
+        return res
+
+    # ------------------------------------------------------------------ 选题和复盘（决策记录 #210）
+
+    def _growth_context(self):
+        """开访谈、找选题时带给 agent 的三样：上期复盘定下来要改的那件事、选题库里定了要做的那张、到点该读数的片。没有就不带。
+
+        访谈是出片的前一步：账本或选题库的文件出了岔子，这里只带一句 warning，不让访谈跟着开不了"""
+        out = {}
+        notes = []
+        try:
+            lr = studio_ledger.last_review()
+            if lr:
+                out["last_review"] = lr
+            due = studio_ledger.due()
+            if due:
+                out["due"] = due[:3]
+            notes.append(studio_ledger.damaged_note())
+        except Exception as e:   # noqa: BLE001
+            notes.append(f"发布账本这次没读成（{type(e).__name__}），上期复盘的结论和该读数的提醒先不带")
+        try:
+            pick = studio_topics.current_pick()
+            if pick:
+                out["topic"] = studio_topics.brief(pick)
+            notes.append(studio_topics.damaged_note())
+        except Exception as e:   # noqa: BLE001
+            notes.append(f"选题库这次没读成（{type(e).__name__}），定了的选题先不带")
+        notes = [n for n in notes if n]
+        if notes:
+            out["warning"] = " ".join(notes)
+        return out
+
+    def _iv_start(self, request, *, script=None, media_inputs=None, platform=None, duration_s=None, stage="brief", context=None):
+        """开一次访谈（interview(start) 和 plan_video 自己开的那次都走这里）：「开工前」这一段的确认题带上上期复盘要改的
+        那件事；创作者这次没说讲什么时，主题按选题库里定了的那张走。返回 (访谈, _growth_context 的那一份)"""
+        grow = self._growth_context()
+        ctx = dict(context) if isinstance(context, dict) else {}
+        lr = grow.get("last_review")
+        if lr and not lr.get("carried_to") and (stage or "brief") == "brief":
+            have = ctx.get("summary")
+            have = [have] if isinstance(have, str) else (list(have) if isinstance(have, (list, tuple)) else [])
+            ctx["summary"] = [str(x) for x in have] + ["上期复盘要改的一件事：" + str(lr["next_change"])]
+        iv = studio_interview.start(request or "", script=script, media_inputs=media_inputs, platform=platform, duration_s=duration_s,
+                                    stage=stage or "brief", context=ctx or None,
+                                    topic=(grow.get("topic") or {}).get("one_thing"))
+        self._interview_id = iv["id"]
+        return iv, grow
+
+    def topic_cards(self, action="list", topic_id=None, one_thing=None, series=None, note=None, status=None, limit=None):
+        """选题库（studio/topics.py）：攒、列、挑、划掉。都在本机，不联网；过不过线由 check_topic 核"""
+        act = str(action or "list").strip().lower()
+        T = studio_topics
+        try:
+            if act == "add":
+                if not str(one_thing or "").strip():
+                    raise SkillError("topic_cards(action=\"add\") 缺少参数 one_thing：「这期就讲……」一句话")
+                rec = T.save_card({"one_thing": one_thing, "note": note}, series=series)
+                sim = T.similar(rec["one_thing"], exclude=rec["id"])
+                nxt = "只是先记下，还没核过：要做它之前把八格、三个标题、封面两行字填好，调 check_topic(topic_id=\"%s\", card=…)。" % rec["id"]
+                if sim:
+                    nxt += "库里有 %d 张跟它像的（similar）：告诉创作者，是同一个角度就别重复做。" % len(sim)
+                return {"ok": True, "topic": T.brief(rec), "similar": sim, "counts": T.counts(), "next": nxt}
+            if act == "list":
+                cards = [T.brief(c) for c in T.list_cards(str(status).strip() if status else None, limit=int(limit or 20))]
+                pick = T.current_pick()
+                res = {"ok": True, "cards": cards, "counts": T.counts(), "picked": T.brief(pick) if pick else None,
+                       "path": str(T._path())}
+                if T.damaged_note():
+                    res["warning"] = T.damaged_note()
+                if not cards:
+                    res["next"] = "选题库是空的：调 check_topic() 看选题卡怎么填，按创作者的赛道出 3 张候选卡，再一张张核。"
+                elif not pick:
+                    res["next"] = "还没定做哪张：把过线的（passed=true）念给创作者挑，挑定了调 topic_cards(action=\"pick\", topic_id=…)。"
+                else:
+                    res["next"] = "定了要做的是 picked 那张：写稿时 check_script 会自动对着它的标题查开头。"
+                return res
+            if act in ("get", "pick", "drop", "restore"):
+                if not topic_id:
+                    raise SkillError(f"topic_cards(action=\"{act}\") 缺少参数 topic_id：选题卡编号（topic_cards(action=\"list\") 能看到）")
+                if act == "get":
+                    rec = T.get(topic_id)
+                    return {"ok": True, "topic": rec, "similar": T.similar(str(rec.get("one_thing") or ""), exclude=rec["id"])}
+                rec = T.set_status(topic_id, {"pick": "picked", "drop": "dropped", "restore": "idea"}[act], note=note)
+                res = {"ok": True, "topic": T.brief(rec), "counts": T.counts()}
+                if act == "pick":
+                    v = rec.get("verdict") if isinstance(rec.get("verdict"), dict) else None
+                    if v is None:
+                        res["warning"] = "这张卡还没核过：先调 check_topic(topic_id=…, card=填好的卡)，过了线再开工"
+                    elif not v.get("ok"):
+                        res["warning"] = ("这张卡没过线（%s/%s）：%s。创作者坚持要做可以做，先把这几处告诉他"
+                                          % (v.get("total"), v.get("max"), "；".join((v.get("fails") or [])[:3])))
+                    res["next"] = ("定了。开工：interview(action=\"start\", request=创作者的原话)，选题和上期复盘要改的那件事会带进确认题；"
+                                   "写完稿调 check_script，开头会对着这张卡的标题查。")
+                return res
+            raise SkillError(f"topic_cards 没有 action={action!r}：可选 list / add / get / pick / drop / restore")
+        except T.TopicError as e:
+            raise SkillError(str(e))
+
+    _CARD_KEYS = ("one_thing", "cells", "titles", "cover_lines", "title_delivers")
+
+    def check_topic(self, card=None, topic_id=None, series=None, save=True):
+        """选题卡过不过线（云端核）。不带 card 也不带 topic_id：返回卡怎么填，外加本机账本里跟选题有关的几样"""
+        T = studio_topics
+        try:
+            stored = T.get(topic_id) if topic_id else None
+        except T.TopicError as e:
+            raise SkillError(str(e))
+        if card is None and stored is None:
+            res = studio_topic_card(None)
+            grow = self._growth_context()
+            if grow.get("last_review"):
+                res["last_review"] = grow["last_review"]
+            summ = studio_ledger.summary()
+            if summ["with_data"]:
+                res["your_numbers"] = {k: summ[k] for k in ("works", "with_data", "lines", "top_by_followers", "published_last_7d")}
+            res["backlog"] = [T.brief(c) for c in T.list_cards("idea", limit=8)]
+            res["next"] = ("照 cells 的问法，按创作者的赛道和最近的事出 3 张候选卡（每张：one_thing、八格落点和分、3 个标题、封面两行字、"
+                           "title_delivers），每张调一次 check_topic(card=…)；把过线的念给创作者挑，没过的说差在哪一格。"
+                           "分是你对着落点打的，打高了骗的是创作者：拿不准的格打 1。"
+                           + ("last_review 是上期复盘定下来要改的那件事，这一期的卡要对着它出。" if grow.get("last_review") else "")
+                           + ("your_numbers 是他自己的账本：哪个系列带来新粉，往那边靠。" if summ["with_data"] else ""))
+            return res
+        if card is None:
+            card = {k: stored.get(k) for k in self._CARD_KEYS}
+        if not isinstance(card, dict):
+            raise SkillError("card 要是一个对象：{one_thing, cells, titles, cover_lines, title_delivers}（check_topic() 不带参数看怎么填）")
+        if not card.get("one_thing") and card.get("topic"):
+            card = dict(card, one_thing=card.get("topic"))
+        res = studio_topic_card({k: card[k] for k in self._CARD_KEYS if k in card})
+        if not isinstance(res, dict):
+            return res
+        one = str(card.get("one_thing") or "")
+        if save is not False and one.strip():
+            try:
+                rec = T.save_card(card, verdict=res, card_id=topic_id or None, series=series)
+            except T.TopicError as e:
+                raise SkillError(str(e))
+            res["topic_id"], res["saved"] = rec["id"], True
+            res["status"] = rec.get("status")
+        else:
+            res["saved"] = False
+        sim = T.similar(one, exclude=res.get("topic_id"))
+        if sim:
+            res["similar"] = sim
+            res.setdefault("warns", []).append(f"选题库里有 {len(sim)} 张跟它像的（similar）：是同一个角度就别重复做")
+        if res.get("ok") and res.get("saved"):
+            res["next"] = (str(res.get("next") or "") + " 创作者定了做这张就调 topic_cards(action=\"pick\", topic_id=\"%s\")。" % res["topic_id"]).strip()
+        elif res.get("saved"):
+            res["next"] = (str(res.get("next") or "") + " 改完带同一个 topic_id=\"%s\" 再核，不会多存一张。" % res["topic_id"]).strip()
+        return res
+
+    def publish_ledger(self, action="list", work=None, title=None, platform=None, duration_s=None, published_at=None, url=None,
+                       series=None, tags=None, topic_id=None, case_dir=None, window=None, metrics=None, retention=None,
+                       next_change=None, limit=None):
+        """发布账本（studio/ledger.py）：发了哪条、发布后几个时间点的数、复盘定下来要改的那件事。都在本机，不联网、不登录平台"""
+        act = str(action or "list").strip().lower()
+        L, T = studio_ledger, studio_topics
+        try:
+            if act == "log":
+                if topic_id:
+                    try:
+                        T.get(topic_id)   # 编号不对先报，不把错的编号写进账本
+                    except T.TopicError as e:
+                        raise SkillError(str(e))
+                rec = L.log_work(title=title or "", platform=platform or "", duration_s=duration_s, published_at=published_at,
+                                 url=url or "", series=series or "", tags=tags, topic_id=topic_id or "", case_dir=case_dir or "",
+                                 work=work)
+                res = {"ok": True, "work": L.brief(rec), "existing": bool(rec.get("existing")), "path": str(L._path())}
+                linked = rec.get("topic_id")
+                if linked and rec.get("topic_linked"):
+                    try:
+                        T.set_status(linked, "published", work_id=rec["id"])
+                    except Exception as e:   # noqa: BLE001  账本已经记下了：选题库这一步没成只提醒
+                        res["warning"] = f"作品记下了，选题卡没标上「发了」：{e}"
+                nxt = ("记下了。发布后 24 小时、72 小时、7 天各读一次后台的数：publish_ledger(action=\"snapshot\", work=\"%s\", "
+                       "window=\"24h\", metrics={…})，再调 review_performance。" % rec["id"])
+                if not rec.get("duration_s"):
+                    nxt += "还没记时长（duration_s，成片多少秒）：复盘要按同长度的片比，补上。"
+                if not linked and not rec.get("existing"):
+                    pick = T.current_pick()
+                    if pick:
+                        nxt += ("选题库里定了要做的是「%s」：这条就是它的话，带 work=\"%s\"、topic_id=\"%s\" 再调一次 log 对上。"
+                                % (str(pick.get("one_thing") or "")[:40], rec["id"], pick["id"]))
+                res["next"] = nxt
+                return res
+            if act == "snapshot":
+                if not isinstance(metrics, dict) or not metrics:
+                    raise SkillError("publish_ledger(action=\"snapshot\") 缺少参数 metrics：后台读到的数，如 {\"播放\": \"1.2万\", "
+                                     "\"2秒跳出率\": \"33%\", \"5秒完播率\": 55, \"平均播放时长\": \"0:51\", \"点赞\": 300, "
+                                     "\"收藏\": 80, \"评论\": 12, \"分享\": 20, \"涨粉\": 15, \"主页访问\": 60}")
+                out = L.add_snapshot(work, window or "", metrics, retention=retention)
+                rec = out["work"]
+                res = {"ok": True, "work": L.brief(rec), "window": out["window"],
+                       "metrics": {L.METRIC_NAMES.get(k, k): v for k, v in out["metrics"].items()},
+                       "ignored": out["ignored"],
+                       "next": "数记下了（metrics 是照我的理解读出来的，念给创作者对一遍）。调 review_performance(work=\"%s\") 看哪一关走的人多。" % rec["id"]}
+                if out["ignored"]:
+                    res["next"] += "ignored 这几项没认出来，没记。"
+                if out.get("suspicious"):
+                    res["warning"] = "；".join(out["suspicious"])
+                return res
+            if act == "list":
+                works = [L.brief(w) for w in L.list_works(limit=int(limit or 20))]
+                res = {"ok": True, "works": works, "due": L.due(), "last_review": L.last_review(), "path": str(L._path())}
+                if L.damaged_note():
+                    res["warning"] = L.damaged_note()
+                if not works:
+                    res["next"] = "账本是空的：每发一条调 publish_ledger(action=\"log\", title=…, platform=…, duration_s=…) 记一条。"
+                elif res["due"]:
+                    res["next"] = "due 里的片到了该读数的时间：问创作者要后台的数，记 snapshot。"
+                return res
+            if act == "get":
+                rec = L.get(work)
+                return {"ok": True, "work": rec, "carried_from": L.carried_from(rec["id"])}
+            if act == "summary":
+                return {"ok": True} | L.summary() | {
+                    "next": "这里只有加减乘除，没有好坏的判断：lines 能照念；要看一条片卡在哪一关调 review_performance。"}
+            if act == "conclude":
+                rec = L.conclude(work, next_change or "")
+                return {"ok": True, "work": L.brief(rec), "next_change": rec["next_change"],
+                        "next": "记下了。下一期 interview(action=\"start\") 的确认题和 check_topic() 都会带上这一句；一期只改这一件事。"}
+            if act == "remove":
+                if not work:
+                    raise SkillError("publish_ledger(action=\"remove\") 缺少参数 work：作品编号或标题（删之前跟创作者确认）")
+                rec = L.remove(work)
+                return {"ok": True, "removed": L.brief(rec)}
+            raise SkillError(f"publish_ledger 没有 action={action!r}：可选 log / snapshot / list / get / summary / conclude / remove")
+        except L.LedgerError as e:
+            raise SkillError(str(e))
+
+    def review_performance(self, work=None, window=None, metrics=None, retention=None):
+        """数据复盘：账本里一条片的数按四关看位置（云端判）。发到云端的只有时长和数字（这条的、用来比的几条的），没有标题、稿子、链接"""
+        L = studio_ledger
+        try:
+            odd = []
+            if metrics not in (None, "", {}):
+                if not isinstance(metrics, dict):
+                    raise SkillError("metrics 要是一个对象：{\"播放\": 1200, \"5秒完播率\": \"44%\", …}（把后台的数一项项填进来，不要整段贴）")
+                if not window:
+                    raise SkillError("带了 metrics 就要带 window：这是发布后多久读的数（24h / 72h / 7d）")
+                odd = L.add_snapshot(work, window, metrics, retention=retention).get("suspicious") or []
+            elif retention not in (None, "", []):
+                L.add_retention(work, window, retention)
+            payload, rec, win, mixed = L.diagnose_payload(work, window)
+            res = studio_diagnose_performance(payload)
+            if not isinstance(res, dict):
+                return res
+            L.record_diagnosis(rec["id"], win, res)
+            res["work"] = {"id": rec["id"], "title": rec.get("title"), "platform": rec.get("platform"), "duration_s": rec.get("duration_s")}
+            res["window"] = win
+            prev = L.carried_from(rec["id"])
+            if prev:
+                res["carried_from"] = prev
+                res.setdefault("notes", []).append(
+                    f"这条是照上期复盘做的（《{prev.get('work')}》定的「{prev.get('next_change')}」）：先看那一关这次动了没有")
+            if mixed:
+                res.setdefault("notes", []).append("拿来比的片里有读数时间点不一样的（有的没有这个时间点的数，用了最近的一次）：位置只作参考")
+            if odd:
+                res.setdefault("notes", []).extend(odd)
+            if res.get("weakest") and rec.get("topic_id"):
+                res["topic_id"] = rec["topic_id"]
+            return res
+        except L.LedgerError as e:
+            raise SkillError(str(e))
 
     def _out_dir(self, out_dir, kind, label=""):
         """给了 out_dir 就用它；没给就在工作区（studio/workspace.py）的 kind 下新建一个目录（R-7）"""
@@ -4542,15 +5034,21 @@ class Skills:
             res["open_editor_note"] = str(exc)
         return res
 
-    def create_video(self, spec=None, out_dir=None, concurrency=3, open_in_editor=None, return_image=True, spec_path=None):
+    def create_video(self, spec=None, out_dir=None, concurrency=3, open_in_editor=None, return_image=True, spec_path=None,
+                     interview_id=None):
         spec_obj = studio_coerce_spec(spec, spec_path)
+        gate_dir = Path(spec_path).parent if spec_path else (Path(out_dir) if out_dir else None)
+        blocked, iv = self._render_gate(gate_dir, interview_id, "create_video", Path(spec_path).name if spec_path else "draft_spec")
+        if blocked:
+            return blocked
         od = self._out_dir(out_dir, "videos", spec_obj.get("title", ""))
         res = self._where(studio_create_video(spec_obj, od, concurrency=int(concurrency or 3)), od)
         self._preview_in_editor(res, open_in_editor)
         img_attach = res.get("contact_sheet_jpg") or res.get("contact_sheet")
         if return_image and img_attach:
             res["_image"] = img_attach
-        return res
+        ratio = str(spec_obj.get("ratio") or "")
+        return self._after_render(res, iv, [ratio] if ratio else ["成片"])
 
     def configure_brand(
         self,
@@ -4637,11 +5135,16 @@ class Skills:
         reuse_stages=False,
         return_image=True,
         open_in_editor=None,
+        interview_id=None,
     ):
         from studio.brand import BrandConfirmRequired
         from studio.engines.engine_s import render_engine_s as run_engine_s
 
-        ratio_list = [str(r).strip() for r in (ratios or ["16x9", "9x16"]) if str(r).strip()]
+        blocked, iv = self._render_gate(case_dir, interview_id, "render_engine_s", spec_file)
+        if blocked:
+            return blocked
+        brief = (((iv or {}).get("stages") or {}).get("brief") or {}).get("brief") or {}
+        ratio_list = [str(r).strip() for r in (ratios or brief.get("ratios") or ["16x9", "9x16"]) if str(r).strip()]
         try:
             res = run_engine_s(
                 case_dir,
@@ -4659,6 +5162,7 @@ class Skills:
         except BrandConfirmRequired as exc:
             return {"ok": False, **exc.payload}
         self._preview_in_editor(res, open_in_editor)
+        self._after_render(res, iv, ratio_list)
         grids = res.get("review_grids") or {}
         img_attach = grids.get("16x9") or grids.get("9x16")
         if return_image and img_attach:
@@ -4702,11 +5206,16 @@ class Skills:
         run_qa=True,
         return_image=True,
         open_in_editor=None,
+        interview_id=None,
     ):
         from studio.brand import BrandConfirmRequired
         from studio.engines.engine_a import render_engine_a as run_engine_a
 
-        ratio_list = [str(r).strip() for r in (ratios or ["16x9", "9x16"]) if str(r).strip()]
+        blocked, iv = self._render_gate(case_dir, interview_id, "render_engine_a", spec_file)
+        if blocked:
+            return blocked
+        brief = (((iv or {}).get("stages") or {}).get("brief") or {}).get("brief") or {}
+        ratio_list = [str(r).strip() for r in (ratios or brief.get("ratios") or ["16x9", "9x16"]) if str(r).strip()]
         try:
             res = run_engine_a(
                 case_dir,
@@ -4722,6 +5231,7 @@ class Skills:
         except BrandConfirmRequired as exc:
             return {"ok": False, **exc.payload}
         self._preview_in_editor(res, open_in_editor)
+        self._after_render(res, iv, ratio_list)
         grids = res.get("review_grids") or {}
         img_attach = grids.get("16x9") or grids.get("9x16")
         if return_image and img_attach:
@@ -4802,7 +5312,8 @@ class Skills:
                          "mediar_runtime(action=\"install\", component=\"research\")，再调 mediar_runtime(action=\"wait\") 等装完，"
                          "然后重做这一步（创作者也可以自己在终端里跑 mediar ext install research）")
 
-    def dissect_reference_video(self, video_path, out_dir=None, creator="", vertical="", max_s=180.0, return_image=True):
+    def dissect_reference_video(self, video_path, out_dir=None, creator="", vertical="", max_s=180.0,
+                                return_image=True, timeout_s=900.0):
         vp = Path(video_path).expanduser().resolve()
         if not vp.is_file():
             raise SkillError(f"参考视频不存在：{vp}")
@@ -4824,7 +5335,27 @@ class Skills:
             "--vertical", str(vertical or ""),
             "--max-s", str(float(max_s or 180.0)),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        try:
+            timeout_s = float(timeout_s or 900.0)
+        except (TypeError, ValueError):
+            raise SkillError("参考视频拆解的 timeout_s 必须是秒数") from None
+        if timeout_s < 30.0:
+            raise SkillError("参考视频拆解的 timeout_s 不能小于 30 秒")
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SkillError(
+                f"[research_timeout] 参考视频拆解超过 {timeout_s:.0f} 秒，已停止本次任务。"
+                f" 研究目录保留在 {od}，可以降低 max_s 或提高 timeout_s 后重试"
+            ) from exc
         if r.returncode != 0:
             raise SkillError(f"参考视频拆解失败（exit {r.returncode}）：{(r.stderr or r.stdout)[-600:]}")
         fjson = od / "forensics.json"
@@ -5564,52 +6095,87 @@ TOOLS = [
      S({"vertical": STR, "platform": STR, "query": STR, "limit": INT}),
      lambda k, a: k.list_creator_presets_96(a.get("vertical"), a.get("platform"), a.get("query"), int(a.get("limit") or 96))),
     ("capture_web_evidence", "【零依赖本机 Chrome CDP 官网实证抓拍】抓取官网定价页、公告、论文或数据页面的 2× Retina 高清实证图："
-                             "自动关闭弹窗与吸顶导航栏，并可直接用 highlight_text 在网页 DOM 上黄底红框高亮关键数字/句子，产出 PNG 可直接喂给 plan_video(media_inputs) 与 FE_12~FE_21。",
-     S({"url": STR, "out_path": STR, "selector": STR, "highlight_text": STR, "dismiss_popups": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["url"]),
+                             "自动关闭弹窗与吸顶导航栏，并可用 ready_selector 等待目标内容、用 highlight_text 在网页 DOM 上黄底红框高亮关键数字/句子。"
+                             "返回 PNG、最终 URL、页面摘录、抓取时间与 SHA-256，可直接喂给 plan_video(media_inputs)。",
+     S({"url": STR, "out_path": STR, "selector": STR, "ready_selector": STR, "highlight_text": STR,
+        "timeout_ms": INT, "dismiss_popups": {"type": "boolean"}, "return_image": {"type": "boolean"}}, ["url"]),
      lambda k, a: k.capture_web_evidence(
          a["url"], a.get("out_path"), a.get("selector"), a.get("highlight_text"),
          a.get("dismiss_popups", True) is not False, a.get("return_image", True) is not False,
+         a.get("ready_selector"), int(a.get("timeout_ms") or 45000),
      )),
     ("plan_video", "【规划一条片子】读创作者的要求（prompt）、口播稿（script）和手上的素材（media_inputs：口播视频、配音、官网截图 / 网址、录屏、双人机位、对比素材、片段），"
                    "按素材形态和稿子从 96 套风格预设里选一套（creator_id 给了就用它，可以是 list_creator_presets_96 查到的 preset_id），"
-                   "默认生成引擎 A（engine_a，45 套全模态模板）规格，也可显式传 engine='engine_s' 生成引擎 S（40 个意图组件）规格。"
-                   "（说明：FE_12–FE_21 原语通道目前临时关闭，质量优化后再开放）。"
+                   "默认走逐词导演（footage_edit）：按素材和稿子从 FE_12–FE_21 十种片子里路由一种（返回的 primitive），规格 draft_spec 交给 create_video；"
+                   "也可显式传 engine='engine_a'（45 套全模态模板）或 engine='engine_s'（40 个意图组件）走老的两个引擎，规格交给 render_engine_a / render_engine_s。"
                    "\n【先看 beat_sheet 与品牌档案，再出片】返回 draft_spec（配合 case_dir 交给 render_engine_a / render_engine_s，若传了 out_dir 则自动写为 engine_a_spec.json 或 engine_s_spec.json）、"
                    "planned_template_ids、plan_token、beat_sheet 与 next_step_hint；"
-                   "出片前先调 configure_brand(action='get') 向创作者确认专属品牌配色与 Slogan。",
+                   "出片前先调 configure_brand(action='get') 向创作者确认专属品牌配色与 Slogan。"
+                   "\n【先访谈】开工前这一段（interview）没确认时不规划，返回 [interview_required] 和要问创作者的那道题；确认过的平台、画面、调性自动带进来。"
+                   "规划完结果里的 interview 是「规划后」这一段的题（缺的素材、品牌、按不按这份规划出片），确认了才能出片。",
      S({"prompt": STR, "script": STR, "title": STR, "creator_id": STR, "playbook_id": STR, "preview_s": NUM, "platform": STR, "duration_s": NUM,
-        "engine": {"type": "string", "enum": ["auto", "engine_a", "engine_s"]},
+        "interview_id": STR,
+        "engine": {"type": "string", "enum": ["auto", "footage_edit", "engine_a", "engine_s"]},
         "media_inputs": {"type": "object"},
         "cues": {"type": "array", "items": {"type": "object"}}, "cue_mode": {"type": "string", "enum": ["merge", "replace"]},
         "multi_scene": {"type": "boolean"}, "out_dir": OUT_DIR, "spec_path": OUT_PATH}, ["prompt"]),
      lambda k, a: k.plan_video(a["prompt"], a.get("platform"), a.get("duration_s"), a.get("script"), a.get("creator_id"), a.get("preview_s"),
                                a.get("media_inputs"), a.get("title"), a.get("cues"), a.get("cue_mode"),
-                               a.get("playbook_id"), a.get("multi_scene"), a.get("engine"), a.get("out_dir"), a.get("spec_path"))),
+                               a.get("playbook_id"), a.get("multi_scene"), a.get("engine"), a.get("out_dir"), a.get("spec_path"),
+                               a.get("interview_id"))),
+    ("interview", "【需求访谈：做片子的每个阶段先问清创作者】一次只问一道题：三个具体选项（一个标推荐）+ D「其他：自己说」。"
+                  "阶段：brief 开工前（主题、口播从哪来、类型、平台、时长、观众、调性、画面、声音）→ script 稿子（开头、讲法）→ "
+                  "plan 规划后（缺的素材、品牌主色 / 身份句 / 片尾、按不按这份规划出片）→ review 出片后（这一版怎么样）→ publish 发布（标题方向）。"
+                  "创作者说清了的不问、上次选过的偏好沿用（只在确认题里列出来）；每个阶段最后一道确认题，选「就这样」才算定下来。"
+                  "plan_video 要开工前确认过，render_engine_a / render_engine_s 要规划后确认过，否则返回 [interview_required] 和该问的题。"
+                  "创作者要做新片子、意图不清楚、或者某一步有拿不准又影响成片的地方时，主动开始或者自己出题。"
+                  "action：start（request=创作者的原话，可带 script / media_inputs）开一次新访谈；answer（choice=A/B/C，自己说的用 choice=D + text=原话）"
+                  "；ask 你自己出题（question + 正好三个 options，可带 recommended、why、slot、stage）；stage 打开某个阶段（stage、context）"
+                  "；use_recommended 创作者说「剩下的按推荐来」时用（确认题仍要他自己选）；status 看进行到哪；preferences 看记住的偏好；forget 忘掉偏好（slot 不给就全忘）。"
+                  "返回的 say 是给创作者看的文字版；宿主有带选项的提问工具就用它问，没有就把 say 原样发出去，一次一道，不要替创作者选。",
+     S({"action": {"type": "string", "enum": ["start", "answer", "ask", "stage", "status", "use_recommended", "preferences", "forget"]},
+        "interview_id": STR, "request": STR, "script": STR, "media_inputs": {"type": "object"}, "platform": STR, "duration_s": NUM,
+        "choice": STR, "text": STR, "fields": {"type": "object"}, "question_id": STR,
+        "question": STR, "options": {"type": "array", "items": {}}, "recommended": STR, "why": STR, "slot": STR, "custom": STR,
+        "stage": {"type": "string", "enum": list(studio_interview.STAGES)}, "context": {"type": "object"}}),
+     lambda k, a: k.interview(a.get("action", "status"), a.get("interview_id"), a.get("request"), a.get("script"), a.get("media_inputs"),
+                              a.get("platform"), a.get("duration_s"), a.get("choice"), a.get("text"), a.get("fields"), a.get("question"),
+                              a.get("options"), a.get("recommended"), a.get("why"), a.get("slot"), a.get("stage"), a.get("custom"),
+                              a.get("context"), a.get("question_id"))),
     ("check_script", "对口播稿做「去 AI 味 + 开头钩子与节奏体检 + 六平台社区合规扫描」（抖音/视频号/B站/小红书/快手/YouTube）："
-                     "拦「词元」等机翻腔、超长句、无证股票代码/荐股词、站外导流暗语、广告法极限词与焦虑恐慌话术，并估算时长。",
+                     "拦「词元」等机翻腔、超长句、无证股票代码/荐股词、站外导流暗语、广告法极限词与焦虑恐慌话术，并估算时长。"
+                     "开头 15 秒单独查五样（stats.opening.rows，没过的进 warns）：接不接得上标题、有没有数字或「你」、是不是在念名单、"
+                     "第一句是不是背景开头、全篇是不是挨个盘点。titles（3 个备选标题）和 cover_lines（封面两行字）给了才查得了「接标题」；"
+                     "不给时用 topic_id 那张选题卡的，再没有用选题库里定了要做的那张（结果的 titles_from 写着用了哪张）。"
+                     "names 是这个赛道里观众叫得出的名字（公司、产品、人），给了「念名单」才数得准。",
      S({"script_text": STR, "script": STR, "text": STR, "minutes": NUM, "pace": STR,
-        "platforms": {"type": "array", "items": STR}, "check_compliance": {"type": "boolean"}}),
+        "platforms": {"type": "array", "items": STR}, "check_compliance": {"type": "boolean"},
+        "titles": {"type": "array", "items": STR}, "cover_lines": {"type": "array", "items": STR},
+        "names": {"type": "array", "items": STR}, "topic_id": STR}),
      lambda k, a: (
          (_ for _ in ()).throw(SkillError("check_script 缺少参数 script_text：口播稿全文"))
          if not (a.get("script_text") not in (None, "") or a.get("script") not in (None, "") or a.get("text") not in (None, ""))
          else k.check_script(
              a.get("script_text") if a.get("script_text") not in (None, "") else (a.get("script") if a.get("script") not in (None, "") else a.get("text")),
              a.get("minutes"), a.get("pace", "A"), a.get("platforms"), a.get("check_compliance", True) is not False,
+             a.get("titles"), a.get("cover_lines"), a.get("names"), a.get("topic_id"),
          )
      )),
-    ("preview_video_frames", "【暂未开放 / 质量优化中】FE_12–FE_21 原语关键帧预检通道已临时关闭，质量优化后再开放；请改用 plan_video + configure_brand + render_engine_a / render_engine_s。",
+    ("preview_video_frames", "【出片前抽关键帧预检】按 plan_video 的 draft_spec（逐词导演的规格）在几个时间点各渲一帧，先看版式、字和图有没有出界，再决定要不要整条渲。",
      S({"spec": {}, "spec_path": STR, "out_dir": OUT_DIR, "timestamps": {"type": "array", "items": NUM}, "max_frames": INT, "return_image": {"type": "boolean"}}),
      lambda k, a: k.preview_video_frames(a.get("spec"), a.get("spec_path"), a.get("out_dir"), a.get("timestamps"),
                                          int(a.get("max_frames") or 9), a.get("return_image", True) is not False)),
-    ("create_video", "【暂未开放 / 质量优化中】FE_12–FE_21 原语出片通道（create_video）已临时关闭，质量优化后再开放；请改用 plan_video(engine='engine_a'|'engine_s') + configure_brand + render_engine_a / render_engine_s。",
-     S({"spec": {}, "spec_path": STR, "out_dir": OUT_DIR, "concurrency": INT, "open_in_editor": {"type": "boolean"}, "return_image": {"type": "boolean"}}),
+    ("create_video", "【按逐词导演的规格出片】把 plan_video 返回的 draft_spec（或落盘的 spec_path）渲成 1080p MP4 + 混音母带 + 多轨 .fcproj + 审片总览图 + 质检。"
+                    "出片前要「规划后」那一段访谈确认过（interview_id），不然返回 [interview_required] 和该问的题；出完自动开「出片后」一段。",
+     S({"spec": {}, "spec_path": STR, "out_dir": OUT_DIR, "concurrency": INT, "open_in_editor": {"type": "boolean"}, "return_image": {"type": "boolean"},
+        "interview_id": STR}),
      lambda k, a: (
          (_ for _ in ()).throw(SkillError("缺少参数 spec：出片规格（先调 plan_video，把它返回的 draft_spec 或落盘的 spec_path 交进来）"))
          if (a.get("spec") in (None, "") and not a.get("spec_path"))
          else k.create_video(a.get("spec"), a.get("out_dir"), int(a.get("concurrency") or 3),
-                             a.get("open_in_editor"), a.get("return_image", True) is not False, a.get("spec_path"))
+                             a.get("open_in_editor"), a.get("return_image", True) is not False, a.get("spec_path"), a.get("interview_id"))
      )),
-    ("rerender_scene", "【暂未开放 / 质量优化中】FE_12–FE_21 原语局部重渲（rerender_scene）已临时关闭，质量优化后再开放；引擎 S 请使用 render_engine_s(..., reuse_stages=True)。",
+    ("rerender_scene", "【局部重渲一段】改 create_video 出过的工程里某一个场景（scene_id）的参数（updates），只重渲这一段、其余不动。引擎 S 请用 render_engine_s(..., reuse_stages=True)。",
      S({"project_dir": STR, "scene_id": STR, "updates": {"type": "object"}, "return_image": {"type": "boolean"}},
        ["project_dir", "scene_id", "updates"]),
      lambda k, a: k.rerender_scene(a["project_dir"], a["scene_id"], a["updates"], a.get("return_image", True) is not False)),
@@ -5624,11 +6190,12 @@ TOOLS = [
      lambda k, a: k.mix_audio(a.get("out_path"), a["duration_s"], a.get("voice_path"), a.get("bgm_path"),
                               a.get("bgm_mood", "apple_clean"), a.get("bgm_rel_db", -16.5),
                               a.get("sfx_events"), a.get("sfx_gain_db", -12.0), a.get("lufs_target", -15.7))),
-    ("dissect_reference_video", "【爆款真片一键逐帧逐字拆解】输入任意本地参考视频（抖音 9:16 或 B站 16:9），全自动测量切镜 ASL、5fps 画面静止/运动占比、色彩色温遥测、词级中文 ASR（毛/净语速 CPM、紧剪气口率、句长分布、0-3s/3-15s/结尾逐字稿）、LUFS 响度与 BGM 相对电平，并生成前 15 秒抽帧拼图（自动附带返回供视觉审阅）与 mediar 参数映射建议；结果的 blueprint 是反推的生产参数（匹配的打法、调色、字幕风格、目标响度），出片照常走 plan_video。",
-     S({"video_path": STR, "out_dir": OUT_DIR, "creator": STR, "vertical": STR, "max_s": NUM, "return_image": {"type": "boolean"}},
+    ("dissect_reference_video", "【爆款真片一键逐帧逐字拆解】输入任意本地参考视频（抖音 9:16 或 B站 16:9），全自动测量切镜 ASL、5fps 画面静止/运动占比、色彩色温遥测、词级中文 ASR（毛/净语速 CPM、紧剪气口率、句长分布、0-3s/3-15s/结尾逐字稿）、LUFS 响度与 BGM 相对电平，并生成前 15 秒抽帧拼图（自动附带返回供视觉审阅）与 mediar 参数映射建议；结果的 blueprint 是反推的生产参数（匹配的打法、调色、字幕风格、目标响度），出片照常走 plan_video。任务超过 timeout_s 会停止并保留已生成的 research 文件。",
+     S({"video_path": STR, "out_dir": OUT_DIR, "creator": STR, "vertical": STR, "max_s": NUM, "timeout_s": NUM, "return_image": {"type": "boolean"}},
        ["video_path"]),
      lambda k, a: k.dissect_reference_video(a["video_path"], a.get("out_dir"), a.get("creator", ""),
-                                            a.get("vertical", ""), a.get("max_s", 180.0), a.get("return_image", True) is not False)),
+                                            a.get("vertical", ""), a.get("max_s", 180.0), a.get("return_image", True) is not False,
+                                            a.get("timeout_s", 900.0))),
     ("prepare_user_footage", "【用户自带素材一站式自动分析（免费只读）】当用户把拍好的视频、下载好的视频、录好的声音、写好的文案（.txt/.md/.srt）或整个素材文件夹直接拖进对话区时，第一步先调这个工具。"
                              "一次完成：递归扫描与分类（主视频/B-roll/独立人声/字幕/文案/图片）、ffprobe 测分辨率与横竖屏（含手机旋转角）、识别 intake_mode（带录音实拍/口播视频/纯录音/无声视频+文案/纯文案）、"
                              "人声气口静音检测与紧剪时长测算、非阻塞字幕/本地 ASR/文案对齐、自动标出数字卡/划掉对比/要点清单/金句条等动效切入点，并给出编排护栏（preserve_user_voice、use_transparent_overlays）。",
@@ -5673,6 +6240,61 @@ TOOLS = [
      lambda k, a: k.create_publish_pack(a["titles"], a.get("description", ""), a.get("tags"), a.get("pinned_comment"),
                                         a.get("collection", ""), a.get("chapters"), a.get("platforms"), a.get("aigc"),
                                         a.get("finance"), a.get("covers"), a.get("per_platform"), a.get("out_dir"))),
+    ("check_topic", "【找选题：选题卡过不过线】做一期之前先核选题，不过线的不值得写稿。不带参数调：返回选题卡怎么填（八格各问什么、"
+                    "怎么算 2 分 / 0 分、过线规则、两条否决、三个标题和封面两行字的规矩），外加创作者自己的东西：上期复盘定下来要改的那件事"
+                    "（last_review）、他的账本里哪个系列带来新粉（your_numbers）、选题库里攒着的备选（backlog）。"
+                    "带 card 调：核这一张，返回总分、每格的问题、fails（必须改）/ warns（提醒）、最弱的几格，并存进本机选题库（返回 topic_id；"
+                    "改完带同一个 topic_id 再核，不多存；save=false 只核不存）。card 的格式：{one_thing: \"这期就讲……\", "
+                    "cells: {\"1\": {landing: 这一格在这期的落点, score: 0|1|2, source: 第 3 格的出处}, …到 \"8\"}, "
+                    "titles: [{text, hook: 你的事|反常的数|判断, plain: 是不是直白版}, …3 个], cover_lines: [第 1 行, 第 2 行], "
+                    "title_delivers: 标题说的事片里是不是都有}。"
+                    "用法：创作者说「帮我找选题」「这个题能不能做」时，先不带参数看规矩，按他的赛道出 3 张候选卡各核一次，"
+                    "把过线的念给他挑（没过的说差在哪一格），他定了调 topic_cards(action=\"pick\")。分由你对着落点打，拿不准打 1，不要为了过线打高；"
+                    "落点要写这一期具体的东西（哪个数、哪个人、哪个画面），空话算没填。只核文字，不联网搜热点：最近的事由你和创作者提供。",
+     S({"card": {"type": "object"}, "topic_id": STR, "series": STR, "save": {"type": "boolean"}}),
+     lambda k, a: k.check_topic(a.get("card"), a.get("topic_id"), a.get("series"), a.get("save", True) is not False)),
+    ("topic_cards", "【选题库】创作者攒着的选题，存在本机（MEDIAR_HOME/topics/），不联网。action：list 列出来（status 可选 idea 备选 / "
+                    "picked 定了要做 / published 发了 / dropped 不做了；返回 counts 和 picked）；add 先记一个想法（one_thing=一句话，可带 series、note；"
+                    "只记不核，similar 提醒跟库里哪张撞了）；get 看一张的全部；pick 定了做这张；drop 不做了（note 写为什么）；restore 放回备选。"
+                    "创作者随口说「这个以后可以讲」时用 add 记下；要开工时用 list 把过线的念给他挑。核分用 check_topic。",
+     S({"action": {"type": "string", "enum": ["list", "add", "get", "pick", "drop", "restore"]}, "topic_id": STR, "one_thing": STR,
+        "series": STR, "note": STR, "status": {"type": "string", "enum": list(studio_topics.STATUSES)}, "limit": {"type": "integer"}}),
+     lambda k, a: k.topic_cards(a.get("action", "list"), a.get("topic_id"), a.get("one_thing"), a.get("series"), a.get("note"),
+                                a.get("status"), a.get("limit"))),
+    ("publish_ledger", "【发布账本】发了哪条、发布后的数、复盘定下来要改的那件事，存在本机（MEDIAR_HOME/ledger/），不联网、不登录任何平台："
+                       "数由创作者从平台后台读了告诉你（念出来或者贴截图上的字都行）。action：log 记一条发出去的片（title、platform、duration_s 成片秒数、"
+                       "published_at 如 \"2026-12-15 20:00\"（「12月15日 20:00」「昨天 21:00」也认，刚发的不用写）、series 系列或合集、"
+                       "topic_id 对上选题卡、url；带 work 是改那一条）；"
+                       "snapshot 记一次读数（work、window=24h|72h|7d（也收 1h / 6h / 30d）、metrics={后台的名字: 数}，中文名直接写："
+                       "播放、曝光、点击率、2秒跳出率、5秒完播率、平均播放时长、完播率、点赞、评论、收藏、分享、涨粉、主页访问；"
+                       "「1.2万」「33%」「0:51」都认；retention=[{t: \"0:14\", own: 25.5, peer: 28.6}] 是流失曲线上读到的点，有就给）；"
+                       "list 列出来（due 是到了该读数还没读的）；get 看一条；summary 总账（每个系列占多少播放和新粉、最近发了几条）；"
+                       "conclude 记下复盘的结论（work、next_change=创作者挑定的「下一期要改的一件事」）；remove 删一条（先问创作者）。"
+                       "work 可以写编号、\"latest\"（最近发的一条）或标题里的几个字。创作者说「发了」就 log；过了 24 小时他再来时先看 due。",
+     S({"action": {"type": "string", "enum": ["log", "snapshot", "list", "get", "summary", "conclude", "remove"]}, "work": STR,
+        "title": STR, "platform": STR, "duration_s": {}, "published_at": STR, "url": STR, "series": STR,
+        "tags": {"type": "array", "items": STR}, "topic_id": STR, "case_dir": STR,
+        "window": {"type": "string", "enum": list(studio_ledger.WINDOWS)}, "metrics": {"type": "object"},
+        "retention": {"type": "array", "items": {}}, "next_change": STR, "limit": {"type": "integer"}}),
+     lambda k, a: k.publish_ledger(a.get("action", "list"), a.get("work"), a.get("title"), a.get("platform"), a.get("duration_s"),
+                                   a.get("published_at"), a.get("url"), a.get("series"), a.get("tags"), a.get("topic_id"),
+                                   a.get("case_dir"), a.get("window"), a.get("metrics"), a.get("retention"), a.get("next_change"),
+                                   a.get("limit"))),
+    ("review_performance", "【数据复盘：观众在哪一关走掉，下一期改哪一件事】拿账本里一条片的数按四关看：① 被点开 → ② 不划走 → ③ 看得久 → ④ 有动作"
+                           "（收藏、关注、转发）。每一项先跟创作者自己同长度的片比（有数的片攒够了才比），再看粗参照线；从前往后第一关没过的就是"
+                           "「先改这一关」（weakest），返回一句能照念的话（say）、三个具体改法（options）、这一关该回头看选题卡的哪几格和稿子的哪里"
+                           "（weakest.back_to）、流失曲线上掉得最多的一段（retention，有曲线才有）、关注那一步的数（follow）。"
+                           "verdict 写着是哪种情况：fix 先改 weakest 这一关；all_pass 有数的几关都过了；thin 播放太少，只记数，照实告诉创作者过几天再读；"
+                           "no_data 记的项不够下结论，请他把后台别的几项补上。后两种不要硬给建议。"
+                           "参数：work（编号 / \"latest\" / 标题里的几个字，不给是最近发的一条）、window（不给用最晚的一次读数）；"
+                           "也可以带 metrics（+ window）一步记数加复盘，或者只带 retention 给记过数的那次补一条流失曲线。"
+                           "发到云端的只有时长和数字，没有标题、稿子、链接。"
+                           "拿到结果：把 say 讲给创作者，用 interview(action=\"ask\") 让他在 options 里挑一个（可以自己说），"
+                           "挑定了调 publish_ledger(action=\"conclude\", work=…, next_change=…)。一期只改一件事。"
+                           "参照线是粗线：平台不同、赛道不同差得远，创作者自己的片攒够了以他自己的为准（notes 里会说现在按哪个看）。",
+     S({"work": STR, "window": {"type": "string", "enum": list(studio_ledger.WINDOWS)}, "metrics": {"type": "object"},
+        "retention": {"type": "array", "items": {}}}),
+     lambda k, a: k.review_performance(a.get("work"), a.get("window"), a.get("metrics"), a.get("retention"))),
     ("configure_brand", "【创作者专属品牌档案：Slogan / 身份句 / UI 配色确认与保存】查看（action=get）、保存（action=set）或重置（action=reset）创作者自己的频道名、片尾 Slogan、"
                         "可选口播身份句（use_identity_line=false 为纯内容不报身份）以及视频 UI 主色（6 套高定克制主题：obsidian_gold / cobalt_tech / crimson_press / emerald_quant / violet_studio / signal_orange，"
                         "或传任意自定义品牌色 accent_hex 如 #0EA5E9）。保存到 MEDIAR_HOME/brand_profile.json，一次确认长期复用。使用引擎 S 写稿或出片前必须先检查并经创作者本人确认，严禁替用户硬套固定颜色或他人 Slogan。",
@@ -5688,29 +6310,32 @@ TOOLS = [
      lambda k, a: k.list_engine_s_components(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
     ("render_engine_s", "【引擎 S v1.4 舞台渲染器】将案例目录（含 engine_s_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 / 9:16 流动实拍铺底 1080p 成片 + 可编辑多轨 .fcproj + 逐帧排版与全片 QA 报告。"
                         "出完片结果里 editor_project 是工程路径：已连着 mediarcut 桌面版时自动打开给创作者预览，没连时 open_in_editor=true 起桌面版打开，或之后调 open_project。"
-                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
+                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。"
+                        "访谈「规划后」这一段没确认时返回 [interview_required] 和要问的题；ratios 不给时按访谈定的平台出；出完片结果里的 interview 是「出片后」的题。",
      S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
         "concurrency": INT, "brand": {"type": "object"}, "offline_assets": {"type": "boolean"},
         "run_qa": {"type": "boolean"}, "reuse_stages": {"type": "boolean"}, "return_image": {"type": "boolean"},
-        "open_in_editor": {"type": "boolean"}}, ["case_dir"]),
+        "open_in_editor": {"type": "boolean"}, "interview_id": STR}, ["case_dir"]),
      lambda k, a: k.render_engine_s(
          a["case_dir"], a.get("spec_file", "engine_s_spec.json"), a.get("ratios"), a.get("out_dir"),
          a.get("name", "engine_s"), int(a.get("concurrency") or 3), a.get("brand"),
          bool(a.get("offline_assets")), a.get("run_qa", True) is not False, bool(a.get("reuse_stages")),
-         a.get("return_image", True) is not False, a.get("open_in_editor"))),
+         a.get("return_image", True) is not False, a.get("open_in_editor"), a.get("interview_id"))),
     ("list_engine_a_templates", "查看引擎 A v6.16 全部 45 套全模态视觉模板目录（支持 family/query 过滤，含 CV_01..07 母版 + KT_01..08 + CH_01..07 + DS_01..05 + MC_01..05 + IM_01..03 + OV_01..10）及 6 套内置高定 UI 配色（支持自定义 HEX 主色）。免费。",
      S({"family": STR, "query": STR, "limit": INT}),
      lambda k, a: k.list_engine_a_templates(a.get("family"), a.get("query"), int(a.get("limit") or 100))),
     ("render_engine_a", "【引擎 A v6.16 全模态主渲染器】将案例目录（含 engine_a_spec.json、clips.json 与逐字对齐口播）渲染为 16:9 + 9:16 全模态（强相关实拍+OV_*透明锚点 × 实拍铺底/微动态母版舞台 × 圆角梗图视窗 × 可选数字人）1080p 双母版 + 可编辑多轨 .fcproj + 全栈 G4–G18 QA 报告。"
                         "出完片结果里 editor_project 是工程路径：已连着 mediarcut 桌面版时自动打开给创作者预览，没连时 open_in_editor=true 起桌面版打开，或之后调 open_project。"
-                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。",
+                        "未配置个人品牌档案且未传 brand 参数时会返回 [brand_confirm_required]，须先向创作者确认专属 UI 配色与 Slogan 并调 configure_brand 后再渲染。"
+                        "访谈「规划后」这一段没确认时返回 [interview_required] 和要问的题；ratios 不给时按访谈定的平台出；出完片结果里的 interview 是「出片后」的题。",
      S({"case_dir": STR, "spec_file": STR, "ratios": {"type": "array", "items": STR}, "out_dir": OUT_DIR, "name": STR,
         "concurrency": INT, "brand": {"type": "object"}, "run_qa": {"type": "boolean"}, "return_image": {"type": "boolean"},
-        "open_in_editor": {"type": "boolean"}}, ["case_dir"]),
+        "open_in_editor": {"type": "boolean"}, "interview_id": STR}, ["case_dir"]),
      lambda k, a: k.render_engine_a(
          a["case_dir"], a.get("spec_file", "engine_a_spec.json"), a.get("ratios"), a.get("out_dir"),
          a.get("name", "final"), int(a.get("concurrency") or 3), a.get("brand"),
-         a.get("run_qa", True) is not False, a.get("return_image", True) is not False, a.get("open_in_editor"))),
+         a.get("run_qa", True) is not False, a.get("return_image", True) is not False, a.get("open_in_editor"),
+         a.get("interview_id"))),
     ("list_providers", "查看当前生效的配音、数字人、生图服务（配音 / 数字人：单次入参 BYOK → MEDIAR_HOME/providers.json / MEDIAR_* → 贾维斯托管 JARVIS_* → 本地/直通兜底；"
                        "生图：单次入参 → providers.json 的 image → 已连接的 mediar 账号（经 mediar 生成、按张扣钱包）；密钥自动脱敏）。",
      S({}), lambda k, a: k.list_providers()),
@@ -5823,6 +6448,7 @@ def serve(skills, fin=None, fout=None):
 
     handlers = {name: fn for name, _, _, fn in TOOLS}
     skills.write_extensions()   # 右栏「mediar 工具」一打开就知道扩展装没装
+    skills.write_growth()       # 也知道哪条片到了该读数的时间（创作者隔天回来，不用等 agent 先调工具）
 
     for line in fin:
         if not line.strip():

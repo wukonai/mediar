@@ -48,3 +48,5 @@ __pycache__/
 /studio/core/node_modules/
 /studio/core/render/public/
 /mediarcut/target/
+/work/ten_types/frame_check/**/sheets/
+/work/ten_types/assets/

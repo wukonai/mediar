@@ -13,11 +13,13 @@ from ANY real video (Douyin 9:16 or Bilibili 16:9) without guessing:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
 import sys
+from datetime import datetime, timezone
 
 # 这个文件由 mediar_mcp.py 当独立脚本起（python dissect.py …），sys.path 里只有 studio/research：补上仓库根目录
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -36,6 +38,18 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 _WHISPER_CACHE: Dict[str, Any] = {}
+ANALYZER_VERSION = "2026.12.12.1"
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def default_whisper_model() -> Path:
@@ -348,7 +362,14 @@ def analyze_transcript(
             for w in seg.words:
                 wt = (w.word or "").strip()
                 if wt:
-                    words.append({"text": wt, "start": round(w.start, 3), "end": round(w.end, 3)})
+                    row = {"text": wt, "start": round(w.start, 3), "end": round(w.end, 3)}
+                    probability = getattr(w, "probability", None)
+                    if probability is not None:
+                        try:
+                            row["probability"] = round(float(probability), 4)
+                        except (TypeError, ValueError):
+                            pass
+                    words.append(row)
 
     # Optional ending 25s CTA transcription for long videos
     ending_cta_text = ""
@@ -449,8 +470,32 @@ def analyze_transcript(
             win_cpms.append(round(wchars / ((w1 - w0) / 60.0), 1))
     cpm_wave_std = round(float(np.std(win_cpms)), 1) if len(win_cpms) >= 2 else None
 
+    language_probability = getattr(info, "language_probability", None)
+    try:
+        language_probability = round(float(language_probability), 4) if language_probability is not None else None
+    except (TypeError, ValueError):
+        language_probability = None
+    word_probabilities = [float(w["probability"]) for w in words if w.get("probability") is not None]
+    low_confidence_words = sum(1 for p in word_probabilities if p < 0.55)
+    asr_warnings: List[str] = []
+    if language_probability is not None and language_probability < 0.8:
+        asr_warnings.append(f"ASR 语言概率偏低（{language_probability:.2f}）")
+    if word_probabilities and low_confidence_words / len(word_probabilities) >= 0.2:
+        asr_warnings.append(f"{low_confidence_words}/{len(word_probabilities)} 个词的识别概率低于 0.55")
+    if not words:
+        asr_warnings.append("没有得到逐词时间，节奏和音频分析无法按词校准")
+
     summary = {
         "detected_language": getattr(info, "language", "zh"),
+        "language_probability": language_probability,
+        "asr_model": str(model_dir or default_whisper_model()),
+        "word_probability": {
+            "available": bool(word_probabilities),
+            "median": round(float(np.median(word_probabilities)), 4) if word_probabilities else None,
+            "low_confidence_count": low_confidence_words,
+            "low_confidence_ratio": round(low_confidence_words / len(word_probabilities), 4) if word_probabilities else None,
+        },
+        "warnings": asr_warnings,
         "analyzed_s": round(analyze_s, 2),
         "total_chars": total_chars,
         "active_speech_s": round(active_speech_s, 2),
@@ -661,6 +706,7 @@ def dissect_video(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat()
     meta = probe_video(vp)
     analyze_s = min(float(meta["duration_s"]), float(max_analyze_s))
     if analyze_s < 2.0:
@@ -692,8 +738,31 @@ def dissect_video(
         vp, out_dir / "sheet_highlights.jpg", highlight_ts, cols=3, thumb_w=480 if not is_v else 300
     )
 
+    warnings: List[str] = []
+    if analyze_s < float(meta["duration_s"]):
+        warnings.append(f"只分析了前 {analyze_s:.1f}s，原视频时长为 {float(meta['duration_s']):.1f}s")
+    if not meta["has_audio"]:
+        warnings.append("输入视频没有音轨，无法进行 ASR、人声和配乐关系分析")
+    if transcript_summary.get("warnings"):
+        warnings.extend(str(x) for x in transcript_summary["warnings"])
+    if cuts.get("cut_count", 0) == 0 and analyze_s >= 15.0:
+        warnings.append("未检测到镜头切换，切镜节奏指标可能不适用于淡入淡出或长连续镜头")
+    completed_at = datetime.now(timezone.utc).isoformat()
     forensics = {
         "schema": "mediar.forensic-dissection/3",
+        "analysis": {
+            "analyzer": "mediar.research.dissect",
+            "analyzer_version": ANALYZER_VERSION,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "source_sha256": _sha256_file(vp),
+            "source_size_bytes": vp.stat().st_size,
+            "requested_max_s": float(max_analyze_s),
+            "analyzed_s": round(analyze_s, 2),
+            "coverage_ratio": round(analyze_s / max(0.01, float(meta["duration_s"])), 4),
+            "warnings": warnings,
+            "confidence": "low" if warnings else "medium",
+        },
         "creator": creator,
         "vertical": vertical,
         "platform": platform or ("douyin" if is_v else "bilibili"),
