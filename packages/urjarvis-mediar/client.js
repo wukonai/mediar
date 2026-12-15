@@ -61,7 +61,9 @@ window.__ModuleLoader__.load({
       plan_video: '排分镜', check_script: '查稿子', check_cover: '查封面', review_video: '审片', mix_audio: '混音',
       dissect_reference_video: '拆参考片', configure_providers: '配置服务', list_providers: '看服务',
       list_creator_playbooks: '看打法', list_creator_presets_96: '看风格预设', create_publish_pack: '发布包',
-      prepare_user_footage: '看素材', capture_web_evidence: '截官网',
+      prepare_user_footage: '看素材', capture_web_evidence: '截官网', interview: '需求访谈', configure_brand: '品牌档案',
+      render_engine_a: '出片', render_engine_s: '出片',
+      check_topic: '核选题', topic_cards: '选题库', publish_ledger: '发布账本', review_performance: '数据复盘',
     }
     // 收费工具被拒时，mediar-mcp 的报错是「[code] 对创作者说的话 下一步：给 agent 的操作」（studio/auth/gate.py，开发文档 A-9）。
     // 卡片上显示「对创作者说的话」；GATE_TEXT 只在取不到时兜底
@@ -142,6 +144,14 @@ window.__ModuleLoader__.load({
         case 'create_cover': return d.covers ? count(d.covers) + ' 张：' + Object.keys(d.covers).join('、') : ''
         case 'check_script': return 'fail ' + count(d.fails) + ' 条 · warn ' + count(d.warns) + ' 条'
         case 'create_publish_pack': return count(d.platforms) + ' 个平台：' + (d.platforms || []).map(p => p.name).join('、')
+        case 'check_topic': return d.verdict ? short(d.verdict, 40) + (d.one_thing ? '　' + short(d.one_thing, 50) : '') : (d.pass_rule ? short(d.pass_rule, 80) : '')
+        case 'topic_cards': return Array.isArray(d.cards) ? count(d.cards) + ' 张' + (d.picked ? '，定了要做：' + short(d.picked.one_thing, 40) : '')
+          : d.topic ? (d.topic.status_name ? d.topic.status_name + '：' : '') + short(d.topic.one_thing, 60) : ''
+        case 'publish_ledger': return Array.isArray(d.works) ? count(d.works) + ' 条' + (count(d.due) ? '，' + count(d.due) + ' 条该读数了' : '')
+          : d.next_change ? '下一期要改：' + short(d.next_change.text, 80)
+            : d.work ? '《' + short(d.work.title, 30) + '》' + (d.window ? ' · ' + d.window + ' 的数记下了' : '')
+              : d.removed ? '删了《' + short(d.removed.title, 30) + '》' : (typeof d.works === 'number' ? d.works + ' 条，' + (d.with_data || 0) + ' 条有数' : '')
+        case 'review_performance': return (d.work ? '《' + short(d.work.title, 24) + '》' + (d.window ? ' · ' + d.window : '') + '　' : '') + short(d.say, 160)
         case 'mediar_runtime': {
           const j = d.job
           const core = j && String(j.components) === 'core'
@@ -179,9 +189,24 @@ window.__ModuleLoader__.load({
         return { color: C.dim, mark: '·', text: '没连接' }
       }
       if (!d || typeof d !== 'object') return { color: C.dim, mark: '·', text: '' }
+      if (d.code === 'interview_required') return { color: C.warn, mark: '?', text: '先和你确认几件事' }
+      if (tool === 'interview') return d.question ? { color: C.warn, mark: '?', text: '等你选' }
+        : d.stage_done ? { color: C.ok, mark: '✓', text: '这一段定了' } : { color: C.dim, mark: '·', text: d.awaiting_agent ? '在想候选' : '' }
       if (tool === 'check_script') return count(d.fails) ? { color: C.err, mark: '✗', text: '查出 ' + count(d.fails) + ' 条要改' }
         : count(d.warns) ? { color: C.warn, mark: '!', text: count(d.warns) + ' 条提醒' } : { color: C.ok, mark: '✓', text: '没查出问题' }
       if (tool === 'create_cover') return d.ok ? { color: C.ok, mark: '✓', text: '做好了' } : { color: C.warn, mark: '!', text: '做好了，质检有提醒' }
+      if (tool === 'check_topic') return !d.verdict ? { color: C.dim, mark: '·', text: '' }
+        : d.ok ? { color: C.ok, mark: '✓', text: '过线，可以做' } : { color: C.err, mark: '✗', text: '先别做，' + count(d.fails) + ' 处没过' }
+      if (tool === 'review_performance') {
+        // verdict 是云端明说的结论种类；「数不够」不能画成「都过了」
+        const v = d.verdict || (d.thin ? 'thin' : d.weakest ? 'fix' : 'no_data')
+        return v === 'thin' ? { color: C.dim, mark: '·', text: '播放太少，只记数' }
+          : v === 'fix' && d.weakest ? { color: C.warn, mark: '!', text: '先改：' + short(d.weakest.name, 16) }
+            : v === 'all_pass' ? { color: C.ok, mark: '✓', text: '几关都过了' }
+              : { color: C.dim, mark: '·', text: '数不够，先不下结论' }
+      }
+      if (tool === 'topic_cards' || tool === 'publish_ledger') return d.warning ? { color: C.warn, mark: '!', text: '有一条提醒' }
+        : { color: C.ok, mark: '✓', text: d.topic || d.work || d.next_change || d.removed ? '记下了' : '' }
       if (tool === 'create_publish_pack') return count(d.fails) ? { color: C.err, mark: '✗', text: '排好了，' + count(d.fails) + ' 条要先改' }
         : count(d.warns) ? { color: C.warn, mark: '!', text: '排好了，' + count(d.warns) + ' 条提醒' } : { color: C.ok, mark: '✓', text: '排好了' }
       const qa = d.qa || {}
@@ -1479,11 +1504,81 @@ window.__ModuleLoader__.load({
             api.openFile ? h(ActionBtn, { id: 'publish-open', quiet: true, onClick: () => api.openFile(last.md), style: { marginTop: 0, marginRight: 0, whiteSpace: 'nowrap', flex: 'none' } }, '打开') : null) : null) : null)
     }
 
-    // 预留的功能按钮：还在做，按钮灰着、写明打算做什么；做好了换成真的工具（和上面的做封面一样替创作者发一句）
-    const RESERVED = [
-      { id: 'topic', title: '找选题', what: '按你的赛道和最近的爆款出选题卡，每个带三个备选标题' },
-      { id: 'review', title: '数据复盘', what: '填上发布 24 小时、72 小时的数，看观众在哪一关走掉、下一期改哪里' },
-    ]
+    // 找选题（check_topic 核选题卡、topic_cards 选题库，决策记录 #210）：按钮替创作者发一句，agent 按赛道出 3 张卡、一张张核，
+    // 过线的念给创作者挑。选题库在这台电脑上（studio.json 的 topics 是 mediar-mcp 从它现算的）；这里只显示几张、定了哪张、最近几张
+    const TOPIC_MAX = 600
+    function TopicTool(props) {
+      const [about, setAbout] = React.useState('')
+      const t = about.trim()
+      const last = props.last
+      const c = (last && last.counts) || {}
+      const go = () => props.say('帮我找选题：先看选题卡怎么填、我上期复盘定下来要改的那件事，按我的赛道出 3 张候选选题卡，一张张核，'
+        + '把过线的念给我挑；没过线的告诉我差在哪一格，不要为了过线把分打高。' + (t ? '\n我的赛道和最近想讲的：\n' + t : ''))
+      const add = () => props.say('把这个想法记进选题库，先不核：\n' + t)
+      return h('div', { 'data-mediar-tool': 'topic' },
+        h(Field, { label: '你的赛道、最近想讲的事（选填；' + about.length + ' / ' + TOPIC_MAX + ' 字）' },
+          h('textarea', { style: { ...field, minHeight: 56, resize: 'vertical' }, value: about, maxLength: TOPIC_MAX, onChange: e => setAbout(e.target.value), 'data-mediar-input': 'topic-about' })),
+        h(ActionBtn, { id: 'topic', disabled: !props.editable, onClick: go }, '让 mediar 出三张选题卡'),
+        h(ActionBtn, { id: 'topic-add', quiet: true, disabled: !t || !props.editable, onClick: add }, '先记下这个想法'),
+        h('div', { style: { color: C.faint, fontSize: 12, marginTop: 6 } }, '一张卡是「这期就讲什么」、八格落点、三个标题和封面两行字；过了线再写稿。'
+          + '选题库只在这台电脑上；核卡要订阅，记想法不用。'),
+        last && (c.idea || c.picked || c.published) ? h('div', { style: { marginTop: 12 }, 'data-mediar-last': 'topic' },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('span', { style: { fontWeight: 600 } }, '选题库'),
+            h('span', { style: { color: C.dim, fontSize: 12 } }, '备选 ' + (c.idea || 0) + ' · 定了 ' + (c.picked || 0) + ' · 发了 ' + (c.published || 0)),
+            h('span', { style: { marginLeft: 'auto', color: C.faint, fontSize: 12, flex: 'none' } }, when(last.at))),
+          last.picked ? Row('定了要做', short(last.picked.one_thing || '', 80), C.ok) : null,
+          (last.recent || []).filter(x => !last.picked || x.id !== last.picked.id).slice(0, 4).map((x, i) => h('div', { key: 'r' + i },
+            Row(x.status_name || '备选', (x.passed === true ? '✓ ' : x.passed === false ? '✗ ' : '') + (x.total != null ? x.total + (x.max ? '/' + x.max : ' 分') + ' ' : '') + short(x.one_thing || '', 70),
+              x.passed === false ? C.warn : undefined)))) : null)
+    }
+
+    // 数据复盘（publish_ledger 发布账本、review_performance 四关诊断，决策记录 #210）：数是创作者从平台后台读了贴进来的，mediar 不登录任何平台。
+    // 按钮替创作者发一句，agent 记数、复盘、给三个改法让创作者挑一个；账本在这台电脑上（studio.json 的 review 是从它现算的）
+    const WINDOWS = [['24h', '24 小时'], ['72h', '72 小时'], ['7d', '7 天']]
+    function ReviewTool(props) {
+      const [nums, setNums] = React.useState('')
+      const [which, setWhich] = React.useState('')
+      const [win, setWin] = React.useState('72h')
+      const t = nums.trim()
+      const last = props.last
+      const go = () => props.say('把这条片的数记进发布账本，再复盘：看观众在哪一关走掉，下一期只改一件事，给我三个改法挑一个。'
+        + '\n哪条：' + (which.trim() || '最近发的一条') + '\n发布后多久读的：' + win + '\n后台的数：\n' + t)
+      const log = () => props.say('我刚发了一条片，记进发布账本：标题、平台、成片多少秒不知道的问我；选题库里定了要做的那张直接对上。')
+      const d = last && last.last
+      const verdict = d ? (d.verdict || (d.thin ? 'thin' : d.weakest ? 'fix' : 'no_data')) : ''
+      const nc = last && last.next_change
+      return h('div', { 'data-mediar-tool': 'review' },
+        h(Field, { label: '后台的数，照着贴（播放、2 秒跳出、5 秒完播、平均播放时长、点赞、收藏、评论、分享、涨粉、主页访问）' },
+          h('textarea', { style: { ...field, minHeight: 72, resize: 'vertical' }, value: nums, maxLength: SCRIPT_MAX, onChange: e => setNums(e.target.value), 'data-mediar-input': 'review-nums' })),
+        h('div', { style: { display: 'flex', gap: 8 } },
+          h('div', { style: { flex: 1, minWidth: 0 } }, h(Field, { label: '哪条片（标题里的几个字；不填是最近发的）' }, h('input', { style: field, value: which, maxLength: 60,
+            onChange: e => setWhich(e.target.value), 'data-mediar-input': 'review-which' }))),
+          h('div', { style: { flex: 'none', width: 104 } }, h(Field, { label: '发布后多久' }, h('select', { style: field, value: win,
+            onChange: e => setWin(e.target.value), 'data-mediar-input': 'review-window' }, WINDOWS.map(([v, n]) => h('option', { key: v, value: v }, n)))))),
+        h(ActionBtn, { id: 'review', disabled: !t || !props.editable, onClick: go }, '记数并复盘'),
+        h(ActionBtn, { id: 'review-log', quiet: true, disabled: !props.editable, onClick: log }, '刚发了一条，记一下'),
+        h('div', { style: { color: C.faint, fontSize: 12, marginTop: 6 } }, '数由你从平台后台读了贴进来，mediar 不登录任何平台；账本只在这台电脑上，发到云端的只有时长和数字。'
+          + '发布后 24 小时、72 小时、7 天各读一次；记账不用订阅，复盘要。'),
+        last && last.works ? h('div', { style: { marginTop: 12 }, 'data-mediar-last': 'review' },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('span', { style: { fontWeight: 600 } }, '发布账本'),
+            h('span', { style: { color: C.dim, fontSize: 12 } }, last.works + ' 条 · ' + (last.with_data || 0) + ' 条有数'),
+            h('span', { style: { marginLeft: 'auto', color: C.faint, fontSize: 12, flex: 'none' } }, when(last.at))),
+          (last.due || []).slice(0, 3).map((x, i) => h('div', { key: 'd' + i }, Row('该读数了', '《' + short(x.title || '', 40) + '》发布满 ' + x.window, C.warn))),
+          d ? Row('最近一次', '《' + short(d.title || '', 30) + '》' + (d.window ? ' · ' + d.window : '')) : null,
+          d ? (verdict === 'thin' ? Row('结论', '播放还太少，只记了数，过几天再读一次', C.dim)
+            : verdict === 'fix' && d.weakest ? Row('先改这一关', d.weakest + (d.metric ? '（' + d.metric + '）' : ''), C.warn)
+              : verdict === 'all_pass' ? Row('结论', '有数的几关都过了', C.ok)
+                : Row('结论', '数还不够，先不下结论：把后台别的几项补上再复盘', C.dim)) : null,
+          d && d.say && verdict !== 'thin' ? h('div', { style: { color: C.dim, fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' } }, short(d.say, 200)) : null,
+          nc ? Row('下一期要改的一件事', short(nc.next_change || '', 120) + (nc.carried_to ? '（已经有一条照它做了）' : ''), nc.carried_to ? C.dim : C.ok) : null,
+          (last.lines || []).map((m, i) => h('div', { key: 'l' + i }, Row('系列', short(m, 120))))) : null)
+    }
+
+    // 预留的功能按钮：还在做，按钮灰着、写明打算做什么；做好了换成真的工具（和上面的做封面一样替创作者发一句）。
+    // 现在一个都没有（找选题、数据复盘做好了，#210）：这一节有预留的才画
+    const RESERVED = []
     function ReservedTools() {
       return h('div', { 'data-mediar-tool': 'reserved' },
         h('div', { style: { color: C.faint, fontSize: 12 } }, '这几个还在做，做好了按钮会亮。'),
@@ -1523,11 +1618,13 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontWeight: 600 } }, '工具')),
         h('div', { style: { color: C.faint, fontSize: 12, marginTop: 2 } }, editable ? '按钮替你在对话里说一句，mediar 去做；结果在对话和这里都看得到。' : '正在回答上一句，答完再点。'),
         err && err !== 'empty' ? h('div', { style: { color: C.warn, fontSize: 12, marginTop: 4 } }, err) : null,
+        h(Section, { title: '找选题' }, h(TopicTool, { say, editable, last: d.topics })),
         h(Section, { title: '做封面' }, h(CoverTool, { say, editable, last: d.cover })),
         h(Section, { title: '查稿子' }, h(ScriptTool, { say, editable, last: d.script })),
         h(Section, { title: '拆参考视频' }, h(DissectTool, { say, editable, last: d.research, rows: extRows })),
         h(Section, { title: '发布包' }, h(PublishTool, { say, editable, last: d.publish, cover: d.cover })),
-        h(Section, { title: '即将推出' }, h(ReservedTools)))
+        h(Section, { title: '数据复盘' }, h(ReviewTool, { say, editable, last: d.review })),
+        RESERVED.length ? h(Section, { title: '即将推出' }, h(ReservedTools)) : null)
     }
 
     // ── 设置里「配音和数字人」（形态 1，开发文档 S-9：原来 app/ 的配音 / 数字人配置表）─────────────────────────────────────
@@ -2060,11 +2157,13 @@ window.__ModuleLoader__.load({
         const s = summary(tool, d, args)
         if (s) rows.push(Row('结果', s))
         const qa = d.qa || {}
-        if (tool === 'check_script' || tool === 'create_cover' || tool === 'create_publish_pack') {
+        if (tool === 'check_script' || tool === 'create_cover' || tool === 'create_publish_pack' || tool === 'check_topic') {
           const q = tool === 'create_cover' ? qa : d
           for (const m of (q.fails || []).slice(0, 3)) rows.push(Row('要改', short(m, 140), C.err))
           for (const m of (q.warns || []).slice(0, 2)) rows.push(Row('提醒', short(m, 140), C.warn))
         }
+        if (tool === 'review_performance') (d.options || []).slice(0, 3).forEach((m, i) => rows.push(Row('改法 ' + (i + 1), short(m, 140))))
+        if (d.warning && typeof d.warning === 'string') rows.push(Row('提醒', short(d.warning, 160), C.warn))
         for (const m of (qa.fail || []).slice(0, 3)) rows.push(Row('fail', short(m, 120), C.err))
         for (const m of (qa.this_step || []).slice(0, 3)) rows.push(Row('提醒', short(m, 120), C.warn))
         if (d.attention) rows.push(Row('注意', short(d.attention, 160), C.warn))
@@ -2076,6 +2175,7 @@ window.__ModuleLoader__.load({
         if (t) rows.push(Row('结果', short(t, 160)))
       }
       const toolsTab = tool === 'create_cover' || tool === 'check_script' || tool === 'create_publish_pack'
+        || tool === 'check_topic' || tool === 'topic_cards' || tool === 'publish_ledger' || tool === 'review_performance'
       const side = api.openTab && tool !== 'mediar_account' && tool !== 'mediar_runtime' && !gate ? h('button', {
         type: 'button', onClick: () => api.openTab(toolsTab ? TOOLS_KIND : KIND),
         style: { all: 'unset', cursor: 'pointer', color: C.faint, fontSize: 12, marginTop: 4, marginRight: 14 },
@@ -2093,8 +2193,49 @@ window.__ModuleLoader__.load({
           d.frame_after ? h(Shot, { frame: d.frame_after, label: '改后', openFile: props.openFile }) : null)
         : tool === 'create_cover' && d && d.audit_sheet ? h('div', { style: { marginTop: 8 } }, h(Picture, { path: d.audit_sheet, label: '160 px 缩略图验收', openFile: props.openFile }))
           : null
-      return h('div', { style: box, 'data-mediar-card': tool }, head, rows.length ? h('div', { style: { marginTop: 6 } }, rows) : null, account, shots,
+      const ivp = d && typeof d === 'object' ? (tool === 'interview' && d.question ? d : (d.interview && d.interview.question ? d.interview : null)) : null
+      const ask = ivp ? h(InterviewAsk, { p: ivp, inputActions: props.inputActions }) : null
+      return h('div', { style: box, 'data-mediar-card': tool }, head, rows.length ? h('div', { style: { marginTop: 6 } }, rows) : null, account, ask, shots,
         h('div', null, side, detail), pre)
+    }
+
+    // 需求访谈的一道题（studio/interview.py）：三个选项 + 自己说。点了替创作者往对话里发一句，agent 再调 interview(action="answer")；
+    // 只发一次（发过的按钮变灰），没有输入框操作的宿主只显示题目和选项
+    function InterviewAsk(props) {
+      const p = props.p || {}
+      const q = p.question || {}
+      const [sent, setSent] = React.useState(null)
+      const [draft, setDraft] = React.useState('')
+      const ia = props.inputActions
+      const can = !!(ia && ia.setDraft && ia.submit) && !sent
+      const send = (key, text) => { if (!can) return; setSent(key); ia.setDraft(text); ia.submit() }
+      const btn = o => h('button', {
+        type: 'button', key: o.key, disabled: !can, 'data-mediar-interview-option': o.key,
+        onClick: () => send(o.key, o.key + '. ' + o.label),
+        style: { all: 'unset', cursor: can ? 'pointer' : 'default', display: 'block', boxSizing: 'border-box', width: '100%', marginTop: 6,
+          padding: '6px 10px', borderRadius: 6, lineHeight: '18px', fontSize: 13, overflowWrap: 'anywhere',
+          border: '1px solid ' + (o.recommended ? C.brand : C.border), color: C.text, opacity: sent && sent !== o.key ? 0.5 : 1,
+          background: sent === o.key ? 'rgba(255,106,0,.12)' : 'transparent' },
+      }, h('b', { style: { marginRight: 6 } }, o.key + '.'), o.label, o.recommended ? h('span', { style: { color: C.brand, marginLeft: 6, fontSize: 12 } }, '推荐') : null)
+      const known = q.kind === 'confirm' && Array.isArray(p.known) ? p.known : []
+      const custom = q.custom || {}
+      const submitOwn = () => { const t = draft.trim(); if (t) send('D', 'D. ' + t) }
+      return h('div', { style: { marginTop: 8, padding: '8px 10px', border: '1px dashed ' + C.border, borderRadius: 6 }, 'data-mediar-interview': q.id || '' },
+        h('div', { style: { color: C.faint, fontSize: 12 } }, (p.stage_name || '需求访谈') + (p.progress ? ' · 第 ' + p.progress.this_stage_asked + ' 问' : '')),
+        h('div', { style: { fontWeight: 600, marginTop: 2 } }, q.text || ''),
+        q.why ? h('div', { style: { color: C.dim, fontSize: 12, marginTop: 2 } }, q.why) : null,
+        known.length ? h('div', { style: { marginTop: 6 } }, known.map((k, i) => Row(k.label, k.value + (k.from ? '（' + k.from + '）' : ''), null, { key: i }))) : null,
+        (q.options || []).map(btn),
+        h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+          h('input', {
+            type: 'text', value: draft, disabled: !can, placeholder: 'D. ' + (custom.placeholder || '其他：自己说'),
+            onChange: e => setDraft(e.target.value), onKeyDown: e => { if (e.key === 'Enter' && !e.isComposing) submitOwn() },
+            'data-mediar-interview-own': '1',
+            style: { flex: '1 1 auto', minWidth: 0, padding: '5px 8px', borderRadius: 6, border: '1px solid ' + C.border, background: 'transparent', color: C.text, fontSize: 13 },
+          }),
+          h('button', { type: 'button', disabled: !can || !draft.trim(), onClick: submitOwn, 'data-mediar-interview-send': '1',
+            style: { all: 'unset', cursor: can && draft.trim() ? 'pointer' : 'default', padding: '5px 12px', borderRadius: 6, background: C.brand, color: '#fff',
+              fontWeight: 600, fontSize: 13, opacity: can && draft.trim() ? 1 : 0.5 } }, '发送')))
     }
 
     // ── 独立版首页下半屏全幅品牌宣传与云服务转化展台（仅在空白新会话 Hero 首屏铺满下部，进入对话后自动收起）───────────────

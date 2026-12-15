@@ -14,13 +14,13 @@ description: 当用户把拍好的视频、下载好的视频、录好的声音�
 1. **先扫素材再开口**：用户消息里只要出现本地视频、音频、文案文件、文件夹路径（含 `@path` 引用），或直接贴了一段自备文案，**第一时间静默调用 `prepare_user_footage(inputs=[...], script_text=...)`**，绝不反问用户「你的视频是横屏还是竖屏 / 多长 / 有没有音频」。
 2. **绝不覆盖用户原声**：只要 `orchestration_hint.preserve_user_voice == true`（用户带了录音或口播视频自带人声），**严禁调 `synthesize_voice` 替换人声**：把返回的 `recommended_media_inputs`（里面有 `voiceover` 或 `talking_head`）原样交给 `plan_video`，出片用的就是原声。
 3. **绝不用不透明 PPT 遮盖用户实拍**：只要 `orchestration_hint.use_transparent_overlays == true`（用户带了实拍或下载视频），**严禁把整段口播替换成纯色静态卡片**。逐词导演会让证据、数字、关键词按口播浮在实拍之上、主讲缩成边上的小圆窗；你要改哪句上什么，用 `plan_video` 的 `cues`。
-4. **零问卷交互，最多问 1 个创作拍板**：禁止甩给用户一长串参数表单。看完 `prepare_user_footage` 结果后，若用户已明确说「直接帮我剪 / 直接出片」，就**直接按推荐方案动手出片**；若用户只丢了素材没说风格，用 **3 行以内人话** 汇报已识别到的素材与编排提案，只问 **1 个轻松的创作选择**（例如「节奏按抖音快剪（去气口 + 推镜 + 重点弹字）还是稳一点的叙事风？点头我就直接出片」）。
+4. **不甩问卷，问得少而准**：禁止甩给用户一长串参数表单。看完 `prepare_user_footage`，用 3 行以内人话汇报识别到的素材，再调 `interview(action="start", request=原话, script=文案, media_inputs=recommended_media_inputs, platform=竖屏素材填 douyin、横屏填 bilibili)` 开访谈：素材里量得出来的（横竖、时长、有没有人声和稿子）它不问，只问剩下没定的，一次一道、三个选项 + 「其他：自己说」（规矩见技能 `mediar-interview`）。用户已明确说「直接帮我剪 / 直接出片」时调 `interview(action="use_recommended")`，把确认题给他点一下就开工。
 
 ---
 
 ## 二、按 `intake_mode` 走
 
-`prepare_user_footage` 返回 `intake_mode` 和 `recommended_media_inputs`。除了 `footage_only_silent`，都是同一条路：`check_script`（有稿子时）→ `plan_video(prompt=..., script=..., media_inputs=recommended_media_inputs)` → 看 `beat_sheet` → `create_video(spec=draft_spec)`。不同的只是口播从哪来：
+`prepare_user_footage` 返回 `intake_mode` 和 `recommended_media_inputs`。除了 `footage_only_silent`，都是同一条路：`interview`（访谈，见第一节第 4 条）→ `check_script`（有稿子时）→ `plan_video(prompt=..., script=..., media_inputs=recommended_media_inputs)` → 看 `beat_sheet` → `create_video(spec=draft_spec)`。不同的只是口播从哪来：
 
 | `intake_mode` | 场景 | 口播从哪来 |
 |---|---|---|

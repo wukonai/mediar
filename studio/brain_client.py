@@ -382,6 +382,9 @@ def check_script(
     pace: str = "A",
     check_compliance: bool = True,
     platforms: Optional[List[str]] = None,
+    titles: Optional[List[str]] = None,
+    cover_lines: Optional[List[str]] = None,
+    names: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     payload = {
         "script_text": script_text,
@@ -389,10 +392,28 @@ def check_script(
         "pace": pace,
         "check_compliance": bool(check_compliance),
         "platforms": platforms,
+        "titles": titles,
+        "cover_lines": cover_lines,
+        "names": names,
     }
     if is_remote_mode():
         return _remote_call("POST", "/v1/brain/check-script", body=payload)
     return _local_brain().check_script(payload)
+
+
+def topic_card(card: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """选题卡：不带 card 取怎么填；带了核这一张过不过线。"""
+    payload = {"card": card}
+    if is_remote_mode():
+        return _remote_call("POST", "/v1/brain/topic-card", body=payload)
+    return _local_brain().topic_card(payload)
+
+
+def diagnose_performance(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """发布后的数按四关看位置。payload 只有时长和数字（本条的、用来比的几条的），不带标题和稿子。"""
+    if is_remote_mode():
+        return _remote_call("POST", "/v1/brain/performance", body=payload)
+    return _local_brain().performance(payload)
 
 
 def check_compliance(*, script_text: Optional[str] = None, platforms: Optional[List[str]] = None) -> Dict[str, Any]:

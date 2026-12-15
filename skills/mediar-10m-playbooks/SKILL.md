@@ -19,5 +19,5 @@ description: 规划新视频、定风格、对标某种头部口播的做法或�
 ## 二、没有参考视频：规划 → 出片
 
 1. 想先看有哪些方向时调 `list_creator_playbooks`（垂类打法）或 `list_creator_presets_96`（96 套风格预设，可按垂类、平台、关键词筛）。创作者点名要某种风格时，把查到的 `preset_id` 当 `plan_video` 的 `creator_id`。
-2. 调 `plan_video(prompt, script, media_inputs, …)`：长片会按中段钩子的间隔排转折。看完 `beat_sheet` 再把 `draft_spec` 交给 `create_video`。
+2. 先按技能 `mediar-interview` 访谈（选了哪套风格也是一道题），再调 `plan_video(prompt, script, media_inputs, …, interview_id=…)`：长片会按中段钩子的间隔排转折。看完 `beat_sheet` 再把 `draft_spec` 交给 `create_video`。
 3. 小改用 `rerender_scene`；大改（换稿子、换素材、换风格）重新 `plan_video`。

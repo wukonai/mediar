@@ -19,7 +19,9 @@
      mediar setup ext research；还没读到扩展状态时不说「这个版本不能」；
    - 右栏「发布包」（决策记录 #134）：没填「这条讲什么」时按钮是灰的；填了以后替创作者发的话里有内容、合集、下期预告、最近做的封面，
      说明只出文字、不上传不发布；最近一次（主标题、每个平台的 ✗ / !、要改的几条、发布包.md 在哪）；发布包的卡片（几个平台、几条要先改）；
-   - 右栏「即将推出」：找选题、数据复盘两个按钮都是灰的，都不另外写要装什么；界面上没有「Remotion」，没有「动效模板」；
+   - 右栏「找选题」「数据复盘」（决策记录 #210）：不再是灰按钮，没有「即将推出」一节了；找选题不填也能按（替创作者请 agent 出三张卡），
+     「先记下这个想法」要填了才能按；数据复盘填了后台的数才能按，发的话里有哪条片、发布后多久、贴的数；两节各显示本机的选题库和账本
+     （几张、定了哪张、该读数的、最近一次复盘先改哪一关、下一期要改的一件事）；四个工具的卡片；界面上没有「Remotion」，没有「动效模板」；
    - 引导「扩展功能」一步：列出拆参考视频（「装」按钮经 setupRequest），不提 Remotion；能装的都装了时不画；
    - 设置里「配音和数字人」：读到的服务、音色、key 填没填；等保存时给「在浏览器里打开」；出错写原因；页面上没有 key。
 5. 接入包里不再有 mediar_modules.js，仓库里没有 app/。
@@ -331,9 +333,42 @@ def part_client(node, studio_doc):
                    "platforms": [{"name": n, "fails": [], "warns": []} for n in ("抖音", "视频号", "B站", "小红书", "快手", "YouTube")]}
     cover_res = {"ok": True, "covers": {"16x9": "/w/c16.png", "4x3": "/w/c43.png", "3x4": "/w/c34.png"}, "audit_sheet": "/w/audit.png",
                  "qa": {"fails": [], "warns": []}}
+    # 这一节测的是界面怎么画「装」按钮。studio.json 是在本机真写的：Linux 上没有 Python 运行时的包，扩展行带 blocked，
+    # 界面（对的）会写「现在装不了」不画按钮。界面测试要的是「能装」那一态，所以把 blocked 去掉，别的字段照旧
+    studio_doc = dict(studio_doc, extensions=[dict(r, blocked=None) for r in studio_doc["extensions"]])
     ext_inst = [dict(r, installed=True, usable=True, version="fw-1.2.1") if r["id"] == "research" else r for r in studio_doc["extensions"]]
     doc_inst = {"extensions": ext_inst, "extensions_at": time.time(), "research": studio_doc["research"]}
     doc_ext = {"extensions": studio_doc["extensions"], "extensions_at": time.time()}
+    one = "这期就讲：充电宝新规之后旧的还能不能带上飞机"
+    doc_grow = {"extensions": studio_doc["extensions"], "extensions_at": time.time(),
+                "topics": {"at": time.time(), "counts": {"idea": 2, "picked": 1, "published": 1, "dropped": 0},
+                           "picked": {"id": "tp-1", "one_thing": one, "total": 13, "passed": True},
+                           "recent": [{"id": "tp-1", "status": "picked", "status_name": "定了要做", "one_thing": one, "total": 13, "max": 16, "passed": True},
+                                      {"id": "tp-2", "status": "idea", "status_name": "备选", "one_thing": "这期就讲：手机快充伤不伤电池", "total": 7, "max": 16, "passed": False},
+                                      {"id": "tp-3", "status": "idea", "status_name": "备选", "one_thing": "高铁上的充电口为什么充得慢", "total": None, "passed": None}]},
+                "review": {"at": time.time(), "works": 2, "with_data": 1,
+                           "due": [{"work_id": "wk-2", "title": "照着改的下一条", "window": "24h", "hours_since": 26.0}],
+                           "last": {"work_id": "wk-1", "title": "你的充电宝下个月可能上不了飞机", "window": "72h", "thin": False, "verdict": "fix",
+                                    "weakest": "② 不划走", "metric": "2 秒跳出率", "say": "先改这一关：② 不划走（2 秒跳出率 44，参照线好 25 / 差 40）。"},
+                           "next_change": {"work_id": "wk-1", "work": "你的充电宝下个月可能上不了飞机", "next_change": "下一期第一句直接说那个数",
+                                           "carried_to": None},
+                           "lines": ["「出行冷知识」2 条，占累计播放的 93%、新粉的 97%"], "recent": []}}
+    topic_ok = {"ok": True, "total": 13, "max": 16, "verdict": "可以做：13/16", "one_thing": one, "fails": [],
+                "warns": ["没有直白版标题（plain=true）：悬念版被说标题党时要有一个能换回去的"], "topic_id": "tp-1", "saved": True}
+    topic_bad = {"ok": False, "total": 7, "max": 16, "verdict": "先别做：7/16，有 2 处没过", "one_thing": "这期就讲：手机快充伤不伤电池",
+                 "fails": ["必答格第 5 格（一个判断）是 0 分：这一格立不住，换个角度或换题", "总分 7/16，没到过线分"], "warns": []}
+    # 只记了播放数：云端说「数不够」（verdict=no_data），不能画成「几关都过了」
+    review_nodata = {"ok": True, "thin": False, "verdict": "no_data", "window": "24h", "work": {"id": "wk-2", "title": "照着改的下一条"},
+                     "weakest": None, "stages": [], "options": [], "say": "数不够，下不了结论：只有播放数，补上后台别的几项", "notes": []}
+    doc_nodata = {"extensions": studio_doc["extensions"], "extensions_at": time.time(),
+                  "review": {"at": time.time(), "works": 1, "with_data": 1, "due": [],
+                             "last": {"work_id": "wk-2", "title": "照着改的下一条", "window": "24h", "thin": False, "verdict": "no_data",
+                                      "weakest": None, "metric": None, "say": "数不够，下不了结论：只有播放数，补上后台别的几项"},
+                             "next_change": None, "lines": [], "recent": []}}
+    review_res = {"ok": True, "thin": False, "verdict": "fix", "window": "72h", "work": {"id": "wk-1", "title": "你的充电宝下个月可能上不了飞机"},
+                  "weakest": {"id": "hold", "name": "② 不划走", "metric": "2 秒跳出率", "value": 44},
+                  "say": "先改这一关：② 不划走（2 秒跳出率 44，参照线好 25 / 差 40）。", "notes": [],
+                  "options": ["下一期第一句直接说那个数", "下一期开头先放结果", "下一期标题和第一句用同一个钩子"]}
     st = {"at": time.time(), "providers": {"tts": {"provider": "minimax", "source": "user_byok", "source_label": "你自己的配置", "ready": True,
                                                    "has_key": True, "voice_id": "female-1"},
                                            "avatar": {"provider": "unconfigured", "source": "unconfigured", "ready": False, "has_key": False}}}
@@ -345,12 +380,12 @@ def part_client(node, studio_doc):
         {"tool": "check_script", "text": json.dumps(script_res, ensure_ascii=False)},
         {"tool": "create_cover", "text": json.dumps(cover_res, ensure_ascii=False)},
         {"pane": "@mediar/urjarvis-mediar-tools", "queue": [None, "empty"]},
-        # 依次给 useState 的值：ToolsPanel 读的 studio.json 和错、setup.json 和错（形态 3 没有）；「做封面」一节开着；主标题、副标题、风格、眉标；
+        # 依次给 useState 的值：ToolsPanel 读的 studio.json 和错、setup.json 和错（形态 3 没有）；「找选题」一节收着；「做封面」一节开着；主标题、副标题、风格、眉标；
         # 最近一次封面的三张图和验收图（Picture 各一个「读不了」）；「查稿子」一节开着；稿子（后面的按初值）
-        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [studio_doc, None, None, "empty", True, "[y:8页论文]改写人类文明", "大模型编年史", "finance_dark",
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [studio_doc, None, None, "empty", False, True, "[y:8页论文]改写人类文明", "大模型编年史", "finance_dark",
                                                        "MEDIAR", False, False, False, False, True, "全网第一！加我微信"]},
         # 拆参考视频扩展装好了：studio.json 只有扩展和最近一次拆的；做封面四个输入框；查稿子；「拆参考视频」开着、路径（带引号）、赛道
-        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_inst, None, None, "empty", True, "", "", "viral_yellow", "", True, "", True,
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_inst, None, None, "empty", False, True, "", "", "viral_yellow", "", True, "", True,
                                                        '"/v/ref 参考.mp4"', "财经"]},
         # 没装、形态 3（没有设置表单）
         {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_ext, None, None, "empty"]},
@@ -360,10 +395,10 @@ def part_client(node, studio_doc):
         {"settings": "mediar-media", "queue": [st, None, "w1", True, pending, None]},
         # r[9]：同 r[4]，在桌面壳里（有选视频的窗口）：路径还空着
         {"pane": "@mediar/urjarvis-mediar-tools", "videoPicker": "/v/选的.mp4",
-         "queue": [doc_inst, None, None, "empty", True, "", "", "viral_yellow", "", True, "", True, "", ""]},
-        # r[10]：「发布包」：做封面、查稿子、拆参考视频三节收着，发布包开着：这条讲什么、合集、下期预告
-        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [studio_doc, None, None, "empty", False, False, False, True,
-                                                       "讲 2026 年大模型从比谁聪明变成抢地盘", "大模型编年史", "谁会第一个涨价"]},
+         "queue": [doc_inst, None, None, "empty", False, True, "", "", "viral_yellow", "", True, "", True, "", ""]},
+        # r[10]：「发布包」：找选题、做封面、查稿子、拆参考视频四节收着，发布包开着：这条讲什么、合集、下期预告；最后「数据复盘」收着
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [studio_doc, None, None, "empty", False, False, False, False, True,
+                                                       "讲 2026 年大模型从比谁聪明变成抢地盘", "大模型编年史", "谁会第一个涨价", False]},
         # r[11]：发布包的卡片
         {"tool": "create_publish_pack", "text": json.dumps(publish_res, ensure_ascii=False)},
         # r[12]–r[14]：mediar_runtime 的卡片：有新版本、正在更新、更新好了（C-6）
@@ -378,6 +413,23 @@ def part_client(node, studio_doc):
         {"tool": "mediar_runtime", "text": json.dumps({"components": rt_comps, "update": {
             "available": True, "current": "0.1.0", "latest": "0.2.0",
             "required": {"why": "revoked", "reason": "改数字卡会丢字", "text": "本机的 mediar 0.1.0 已经撤回（改数字卡会丢字）"}}})},
+        # r[17]：「找选题」开着、填了赛道，别的五节收着
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_grow, None, None, "empty", True, "做出行冷知识，最近想讲充电宝新规",
+                                                       False, False, False, False, False]},
+        # r[18]：「数据复盘」开着：贴的数、哪条片、发布后多久；别的五节收着
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_grow, None, None, "empty", False, False, False, False, False, True,
+                                                       "播放 1.2万\n2秒跳出率 44%", "充电宝", "24h"]},
+        # r[19]–r[23]：四个工具的卡片：核选题过线 / 没过线、复盘、记数、选题库
+        {"tool": "check_topic", "text": json.dumps(topic_ok, ensure_ascii=False)},
+        {"tool": "check_topic", "text": json.dumps(topic_bad, ensure_ascii=False)},
+        {"tool": "review_performance", "text": json.dumps(review_res, ensure_ascii=False)},
+        {"tool": "publish_ledger", "text": json.dumps({"ok": True, "work": {"id": "wk-1", "title": "你的充电宝下个月可能上不了飞机"}, "window": "72h",
+                                                        "metrics": {"播放": 12000}}, ensure_ascii=False)},
+        {"tool": "topic_cards", "text": json.dumps({"ok": True, "cards": [{"id": "tp-1"}, {"id": "tp-2"}], "counts": {"idea": 1, "picked": 1},
+                                                     "picked": {"id": "tp-1", "one_thing": "这期就讲：充电宝新规之后旧的还能不能带上飞机"}}, ensure_ascii=False)},
+        # r[24]、r[25]：数不够时的复盘卡片和右栏（「数据复盘」开着）
+        {"tool": "review_performance", "text": json.dumps(review_nodata, ensure_ascii=False)},
+        {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_nodata, None, None, "empty", False, False, False, False, False, True, "", "", "72h"]},
     ]
     # 有设置表单（形态 1 的 dsh 有 configForms）时：MediaSection 多读一次表单的状态（useForm 的 tick）
     form_cases = [
@@ -414,7 +466,9 @@ def part_client(node, studio_doc):
           "fail 1 条 · warn 1 条" in t[0] and "查出 1 条要改" in t[0] and "检出站外导流" in t[0] and "mediar 工具" in t[0], t[0])
     check("4. 封面卡片：3 张：16x9、4x3、3x4、「做好了」、验收图", "3 张：16x9、4x3、3x4" in t[1] and "做好了" in t[1] and "160 px 缩略图验收" in t[1], t[1])
     a0 = {x["id"]: x["disabled"] for x in r[2].get("actions", [])}
-    check("4. 右栏「mediar 工具」：没填时四个按钮都是灰的，没有最近一次", a0 == {"cover": True, "check": True, "rewrite": True, "publish": True}
+    check("4. 右栏「mediar 工具」：没填时做封面、查稿子、发布包、记想法、记数并复盘的按钮都是灰的，没有最近一次；"
+          "「出三张选题卡」「刚发了一条」不用填就能按",
+          a0 == {"topic": False, "topic-add": True, "cover": True, "check": True, "rewrite": True, "publish": True, "review": True, "review-log": False}
           and "最近一次" not in t[2] and "做封面" in t[2] and "查稿子" in t[2], (a0, t[2][:300]))
     sent = r[3].get("sent", [])
     check("4. 右栏「mediar 工具」：按「让 mediar 做封面」替创作者发的话里有主标题、副标题、风格、眉标",
@@ -426,13 +480,16 @@ def part_client(node, studio_doc):
           "最近一次：[y:8页论文]改写人类文明" in t[3] and "16:9" in t[3] and "放在 /w" in t[3] and "检出站外导流" in t[3]
           and "视频号/小红书" in t[3] and "怎么改：删掉加微" in t[3] and "句式重复" in t[3], t[3])
     check("4. 右栏「拆参考视频」：还没读到扩展状态时不说「这个版本不能」", "还没读到拆参考视频的扩展" in t[2] and "这个版本" not in t[2], t[2][:600])
-    resv = {x["id"]: x["disabled"] for x in r[2].get("reserved", [])}
-    check("4. 右栏「即将推出」：找选题、数据复盘两个按钮都是灰的（发布包做好了，不在这里了；动效模板库删了，#159）", resv == {"topic": True, "review": True}
-          and "动效模板" not in t[2] and "即将推出" in t[2] and "找选题" in t[2] and "数据复盘" in t[2] and "发布后复盘" not in t[2] and "发布包" in t[2], resv)
+    s2 = r[2].get("sent", [])
+    check("4. 右栏没有灰按钮了：找选题、数据复盘是两节真的工具，没有「即将推出」（#210；动效模板库删了，#159）",
+          not r[2].get("reserved") and "即将推出" not in t[2] and "动效模板" not in t[2] and "找选题" in t[2] and "数据复盘" in t[2]
+          and "发布后复盘" not in t[2] and "发布包" in t[2] and t[2].index("找选题") < t[2].index("做封面") < t[2].index("数据复盘")
+          and any(x.startswith("帮我找选题：") and "我的赛道和最近想讲的" not in x for x in s2) and any(x.startswith("我刚发了一条片，记进发布账本") for x in s2),
+          (r[2].get("reserved"), s2))
     s4, a4 = r[4].get("sent", []), {x["id"]: x["disabled"] for x in r[4].get("actions", [])}
     check("4. 右栏「拆参考视频」装好了：按钮发的话里有赛道和路径（去掉引号）",
-          s4 == ["拆一下这条参考视频：切镜、画面、响度和开头怎么写的，再反推一份能直接做片的蓝图。赛道是财经。\n/v/ref 参考.mp4"] and a4.get("dissect") is False,
-          (s4, a4))
+          [x for x in s4 if x.startswith("拆一下")] == ["拆一下这条参考视频：切镜、画面、响度和开头怎么写的，再反推一份能直接做片的蓝图。赛道是财经。\n/v/ref 参考.mp4"]
+          and a4.get("dissect") is False, (s4, a4))
     check("4. 右栏「拆参考视频」：最近一次拆的（文件名、像哪一类、节奏、语速、开头 3 秒、放在哪），不再画装扩展的卡片",
           "最近一次：爆款参考.mp4" in t[4] and "finance_explainer · finance_dark · 9:16" in t[4] and "镜头中位 2.1 秒，每分钟 24.3 刀" in t[4]
           and "296 字/分，响度 -14.2 LUFS" in t[4] and "开头 3 秒" in t[4] and "放在 /w/research/爆款参考" in t[4] and "ext-research" not in a4, t[4][-700:])
@@ -472,6 +529,35 @@ def part_client(node, studio_doc):
           and "更新好了" in t[14], (t[13], t[14]))
     check("4. mediar_runtime 卡片：本机版本撤回了时写原因和「请更新到 0.2.0」，状态是「要更新」",
           "已经撤回（改数字卡会丢字），请更新到 0.2.0" in t[16] and "要更新" in t[16] and "有新版本" not in t[16], t[16])
+    s17, a17 = r[17].get("sent", []), {x["id"]: x["disabled"] for x in r[17].get("actions", [])}
+    check("4. 右栏「找选题」：填了赛道，两个按钮发的话（出三张卡一张张核、不为过线打高分；先记下不核）；别的几节收着时只有这两个按钮",
+          a17 == {"topic": False, "topic-add": False} and len(s17) == 2
+          and s17[0].startswith("帮我找选题：") and "3 张候选选题卡" in s17[0] and "不要为了过线把分打高" in s17[0]
+          and s17[0].endswith("我的赛道和最近想讲的：\n做出行冷知识，最近想讲充电宝新规")
+          and s17[1] == "把这个想法记进选题库，先不核：\n做出行冷知识，最近想讲充电宝新规", (a17, s17))
+    check("4. 右栏「找选题」：本机选题库（备选 / 定了 / 发了各几张、定了要做哪张、最近几张过没过线）；说明选题库只在这台电脑上",
+          "备选 2 · 定了 1 · 发了 1" in t[17] and "定了要做" in t[17] and "充电宝新规之后旧的还能不能带上飞机" in t[17]
+          and "✗ 7/16 这期就讲：手机快充伤不伤电池" in t[17] and "✓ 13/16" not in t[17] and "高铁上的充电口" in t[17] and t[17].count("充电宝新规之后") == 1
+          and "只在这台电脑上" in t[17], t[17][-900:])
+    s18, a18 = r[18].get("sent", []), {x["id"]: x["disabled"] for x in r[18].get("actions", [])}
+    check("4. 右栏「数据复盘」：填了数，按钮发的话里有哪条片、发布后多久、贴的数，要三个改法挑一个；「刚发了一条」请 agent 记账本",
+          a18 == {"review": False, "review-log": False} and len(s18) == 2 and s18[0].startswith("把这条片的数记进发布账本，再复盘：")
+          and "下一期只改一件事" in s18[0] and s18[0].endswith("\n哪条：充电宝\n发布后多久读的：24h\n后台的数：\n播放 1.2万\n2秒跳出率 44%")
+          and s18[1].startswith("我刚发了一条片，记进发布账本"), (a18, s18))
+    check("4. 右栏「数据复盘」：本机账本（几条、几条有数、该读数的、最近一次先改哪一关、下一期要改的一件事、系列占比）；说明不登录平台",
+          "2 条 · 1 条有数" in t[18] and "该读数了" in t[18] and "《照着改的下一条》发布满 24h" in t[18] and "先改这一关" in t[18]
+          and "② 不划走（2 秒跳出率）" in t[18] and "下一期要改的一件事" in t[18] and "下一期第一句直接说那个数" in t[18]
+          and "出行冷知识" in t[18] and "不登录任何平台" in t[18] and "只有时长和数字" in t[18], t[18][-900:])
+    check("4. 核选题的卡片：过线写「可以做：13/16」「过线，可以做」和提醒；没过线写「先别做，2 处没过」和要改的两条；都能去右栏「mediar 工具」",
+          "核选题" in t[19] and "可以做：13/16" in t[19] and "过线，可以做" in t[19] and "直白版" in t[19] and "mediar 工具" in t[19]
+          and "先别做，2 处没过" in t[20] and "必答格第 5 格" in t[20] and "没到过线分" in t[20], (t[19], t[20]))
+    check("4. 数据复盘、发布账本、选题库的卡片：先改哪一关和三个改法；哪条片哪个时间点的数记下了；几张卡、定了哪张",
+          "数据复盘" in t[21] and "先改：② 不划走" in t[21] and "改法 1" in t[21] and "改法 3" in t[21] and "下一期标题和第一句用同一个钩子" in t[21]
+          and "发布账本" in t[22] and "《你的充电宝下个月可能上不了飞机》 · 72h 的数记下了" in t[22] and "记下了" in t[22]
+          and "选题库" in t[23] and "2 张，定了要做：这期就讲：充电宝新规" in t[23], (t[21], t[22], t[23]))
+    check("4. 数不够时（只记了播放数）：卡片和右栏都写「数不够」，不写「几关都过了」，也不给改法",
+          "数不够，先不下结论" in t[24] and "几关都过了" not in t[24] and "改法 1" not in t[24]
+          and "数还不够，先不下结论" in t[25] and "几关都过了" not in t[25] and "先改这一关" not in t[25], (t[24], t[25][-500:]))
     tf = [x.get("text", "") + json.dumps(x.get("error", ""), ensure_ascii=False) for x in rf]
     check("4. 设置「mediar 账号」：没有设置表单时「排查问题」给终端里的命令 mediar support-bundle",
           "排查问题" in t[15] and "mediar support-bundle" in t[15] and not r[15].get("actions"), t[15][-400:])
@@ -488,7 +574,7 @@ def part_client(node, studio_doc):
           rf[2])
     a3 = {x["id"]: x["disabled"] for x in rf[3].get("actions", [])}
     check("4. 右栏「拆参考视频」没装、形态 1：「装（约 N MB）」直接经 setupRequest 起 mediar setup ext research，不往对话里发",
-          a3.get("ext-research") is False and "装（约 " in tf[3] and not rf[3].get("sent")
+          a3.get("ext-research") is False and "装（约 " in tf[3] and not any(x.startswith("帮我装") for x in rf[3].get("sent", []))
           and [(x["key"], x["value"].get("action"), x["value"].get("args")) for x in rf[3].get("requests", [])] == [("setupRequest", "ext", ["research"])],
           (a3, rf[3].get("requests"), tf[3][-500:]))
     o4 = {x["id"]: x["disabled"] for x in rf[4].get("steps", [])}

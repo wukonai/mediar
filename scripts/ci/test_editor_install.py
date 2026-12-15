@@ -74,9 +74,6 @@ def main():
         print(f"[{'PASS' if ok else 'FAIL'}] {label}" + (f"：{detail}" if detail and not ok else ""))
 
     import mediar_mcp
-    t = mediar_mcp.editor_missing(["editor-cli", "editor-desktop"])
-    real_mb = round(C.platform_spec("editor-cli")["size"] / 1e6)
-    check("桌面版要命令行和桌面版两个组件：官方包是同一个，大小只算一次", f"约 {real_mb} MB" in t and t.startswith("[editor_missing]"), t)
 
     tmp = Path(tempfile.mkdtemp(prefix="mediar_ed_")).resolve()
     srv = Server()
@@ -96,8 +93,21 @@ def main():
                                                "entries": {"filmcraft_cli" if c["name"] == "editor-cli" else "mediar_editor":
                                                            "bin/filmcraft-cli" if c["name"] == "editor-cli" else "bin/filmcraft"}}
         assert not C.validate(doc)
+        ed_ver = next(c["version"] for c in doc["components"] if c["name"] == "editor-cli")   # 版本跟着清单走，不写死
         man = tmp / "manifest.json"
         man.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        # 仓库的清单没有 Linux 一项（Linux 的包没批），所以这一条也要按测试自己写的清单读，不然在 Linux 上读不到大小
+        old_man = os.environ.get("MEDIAR_COMPONENTS_MANIFEST")
+        os.environ["MEDIAR_COMPONENTS_MANIFEST"] = str(man)
+        try:
+            t = mediar_mcp.editor_missing(["editor-cli", "editor-desktop"])
+            real_mb = round(C.platform_spec("editor-cli")["size"] / 1e6)
+        finally:
+            if old_man is None:
+                os.environ.pop("MEDIAR_COMPONENTS_MANIFEST", None)
+            else:
+                os.environ["MEDIAR_COMPONENTS_MANIFEST"] = old_man
+        check("桌面版要命令行和桌面版两个组件：官方包是同一个，大小只算一次", f"约 {real_mb} MB" in t and t.startswith("[editor_missing]"), t)
         proj = tmp / "work" / "view_a.fcproj"
         proj.parent.mkdir()
         shutil.copy(ROOT / "work" / "cp1" / "view_a.fcproj", proj)
@@ -149,12 +159,12 @@ def main():
             err, text = mcp.call("mediar_runtime", {"action": "wait", "timeout_s": 60})
             j = json.loads(text) if not err else {}
             check("wait：装好了（无头只要编辑器命令行）", not err and (j.get("job") or {}).get("state") == "done"
-                  and "editor-cli 0.20.1" in (j.get("job") or {}).get("done", []), text)
+                  and f"editor-cli {ed_ver}" in (j.get("job") or {}).get("done", []), text)
 
             err, text = mcp.call("timeline_overview")
             ov = json.loads(text) if not err else {}
             check("装好以后同一个服务里接着改：timeline_overview 读出时间线", not err and len(ov.get("elements") or []) > 10, text[:300])
-            check("用的是 MEDIAR_HOME 里新装的命令行", marker.is_file() and (home / "runtime" / "editor-cli" / "0.20.1" / "fc" / "bin" / "filmcraft-cli").is_file())
+            check("用的是 MEDIAR_HOME 里新装的命令行", marker.is_file() and (home / "runtime" / "editor-cli" / ed_ver / "fc" / "bin" / "filmcraft-cli").is_file())
             err, text = mcp.call("mediar_runtime", {"action": "install"})
             check("再 install：说已经装好了", not err and json.loads(text).get("already") is True, text)
         finally:

@@ -38,6 +38,9 @@ def check_script_text(
     pace: str = "A",
     check_compliance: bool = True,
     platforms: Optional[List[str]] = None,
+    titles: Optional[List[str]] = None,
+    cover_lines: Optional[List[str]] = None,
+    names: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     return brain_client.check_script(
         script_text,
@@ -45,6 +48,9 @@ def check_script_text(
         pace=pace,
         check_compliance=check_compliance,
         platforms=platforms,
+        titles=titles,
+        cover_lines=cover_lines,
+        names=names,
     )
 
 

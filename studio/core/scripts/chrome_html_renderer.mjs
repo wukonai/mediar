@@ -69,6 +69,31 @@ function fixH264(args) {
   return kept;
 }
 
+/**
+ * 截图字节是否完整、尺寸对得上（JPEG 看 SOF 尺寸和 EOI 结尾，PNG 看 IHDR 尺寸）。
+ * 无头 Chrome 偶尔交出半截或尺寸不对的图，ffmpeg 解出来整帧是乱的；调用方拿到 false 就重截。
+ */
+function shotLooksValid(buf, width, height, fmt) {
+  if (!buf || buf.length < 64) return false;
+  if (fmt === "png") {
+    if (buf.readUInt32BE(0) !== 0x89504e47) return false;
+    return buf.readUInt32BE(16) === width && buf.readUInt32BE(20) === height;
+  }
+  if (buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  if (buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9) return false;
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) { i += 1; continue; }
+    const m = buf[i + 1];
+    if (m === 0xff) { i += 1; continue; }
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return buf.readUInt16BE(i + 5) === height && buf.readUInt16BE(i + 7) === width;
+    }
+    i += 2 + buf.readUInt16BE(i + 2);
+  }
+  return false;
+}
+
 async function findPlaywrightHeadlessShell() {
   const roots = [
     path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
@@ -589,6 +614,7 @@ class WarmStageSession {
     const qaFrame = Math.min(totalFrames - 1, Math.round(totalFrames * 0.72));
     const qaEvery = job.qaEvery ? Math.max(1, Number(job.qaEvery)) : 0;
     const qaHits = [];
+    const captureRetries = [];
     for (let f = startFrame; f < endFrame; f++) {
       const tSec = f / fps;
       const frameRes = await this.cdp.send(
@@ -643,14 +669,31 @@ class WarmStageSession {
             captureBeyondViewport: false,
             clip: { x: 0, y: 0, width, height, scale: 1 },
           };
-      const { data } = await this.cdp.send("Page.captureScreenshot", shotOpt, this.sessionId);
-      const buf = Buffer.from(data, "base64");
+      let buf = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const { data } = await this.cdp.send("Page.captureScreenshot", shotOpt, this.sessionId);
+        buf = Buffer.from(data, "base64");
+        if (!shotLooksValid(buf, width, height, shotOpt.format)) {
+          process.stderr.write(`[chrome_html_renderer] 第 ${f} 帧截图不完整（${buf.length} 字节），重截 ${attempt + 1}/3\n`);
+          captureRetries.push({ frame: f, why: "incomplete", bytes: buf.length });
+          continue;
+        }
+        // 同一页面状态连截两次应当逐字节一样；不一样说明其中一张是合成没跟上的坏图，再截一次取后两张一致的
+        const again = Buffer.from((await this.cdp.send("Page.captureScreenshot", shotOpt, this.sessionId)).data, "base64");
+        if (again.equals(buf)) break;
+        process.stderr.write(`[chrome_html_renderer] 第 ${f} 帧两次截图不一致（${buf.length} / ${again.length} 字节），重截 ${attempt + 1}/3\n`);
+        captureRetries.push({ frame: f, why: "mismatch", bytes: [buf.length, again.length] });
+        buf = again;
+      }
       if (!ff.stdin.write(buf)) {
         await new Promise((r) => ff.stdin.once("drain", r));
       }
     }
     ff.stdin.end();
     await ffDone;
+    if (captureRetries.length) {
+      await fs.writeFile(`${outVideo}.capture_retries.json`, JSON.stringify(captureRetries), "utf-8");
+    }
     if (job.qaPath && qaEvery > 0) {
       const qaOut = path.resolve(job.qaPath);
       await fs.mkdir(path.dirname(qaOut), { recursive: true });

@@ -16,6 +16,7 @@ from pathlib import Path
 
 # 不碰跑测试的人自己的 ~/.mediar：会话、租约、公钥和时钟记录、工具调用记录都在那里
 os.environ["MEDIAR_HOME"] = tempfile.mkdtemp(prefix="mediar_home_test_")
+os.environ["MEDIAR_INTERVIEW"] = "off"   # 这里测的是出片 / 改片本身；需求访谈的把关在 test_interview.py 测
 atexit.register(shutil.rmtree, os.environ["MEDIAR_HOME"], True)
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

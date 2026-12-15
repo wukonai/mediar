@@ -54,6 +54,28 @@ _VALID_XFADES = frozenset({
 })
 
 
+def _mux_final(silent_mp4: Path, audio_wav: Path, final_mp4: Path, total_dur: float, fps: int = 30) -> None:
+    """画面（原样拷贝）和混音封成成片。
+
+    不用 ``-shortest``：画面是拷贝流，带 B 帧时 ``-shortest`` 在音频结束处截，会把结尾的好几帧一起截掉
+    （逐帧检查里白板那条少了 4 帧）。改成两条都放完，再用 ``-t`` 只拦住比画面多出一帧以上的音频尾巴。
+    """
+    ffmpeg_compat.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(silent_mp4),
+            "-i", str(audio_wav),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-t", f"{float(total_dur) + 1.0 / max(1, int(fps)):.3f}",
+            "-movflags", "+faststart",
+            str(final_mp4),
+        ],
+        check=True,
+    )
+
+
 def _concat_with_xfade(
     clips: List[Path],
     durations: List[float],
@@ -151,6 +173,48 @@ def _concat_with_xfade(
         check=True,
     )
     return out_video, starts, round(cur_dur, 3)
+
+
+def fcproj_media_report(fcproj: Path, root: Path) -> Dict[str, Any]:
+    """工程文件里引用的素材是不是都在、都在出片目录里（删掉 _studio_cache 也不离线）。
+
+    返回 ``{"total", "missing", "outside"}``：``missing`` 是文件不在的路径，``outside`` 是不在 ``root`` 下的路径
+    （比如还指着缓存目录、临时目录）。两样都空才算这份工程能单独拷走、换台机器重新链接一次就能打开。
+    """
+    out: Dict[str, Any] = {"total": 0, "missing": [], "outside": []}
+    try:
+        doc = json.loads(Path(fcproj).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        out["error"] = "unreadable"
+        return out
+    root_r = Path(root).resolve()
+    cache_r = (root_r / "_studio_cache").resolve()
+    seen: set = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "path" and isinstance(v, str) and v and v not in seen:
+                    seen.add(v)
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(doc)
+    for raw in sorted(seen):
+        pth = Path(raw)
+        if not pth.is_absolute() and not re.match(r"^[A-Za-z]:[/\\]", raw):
+            continue
+        out["total"] += 1
+        if not pth.is_file():
+            out["missing"].append(raw)
+            continue
+        rp = pth.resolve()
+        if rp != root_r and root_r not in rp.parents or cache_r in rp.parents:
+            out["outside"].append(raw)
+    return out
 
 
 def _try_build_fcproj(
@@ -368,20 +432,7 @@ def _assemble_and_master(
             work_dir=work_dir / "audio_work",
         )
 
-        ffmpeg_compat.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(silent_mp4),
-                "-i", str(audio_wav),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-                "-shortest",
-                "-movflags", "+faststart",
-                str(final_mp4),
-            ],
-            check=True,
-        )
+        _mux_final(silent_mp4, audio_wav, final_mp4, total_dur, fps)
 
     # Collect per-scene DOM layout QA (both Engine A `issues` and Engine S `hits`)
     layout_issues: Dict[str, Any] = {}
@@ -416,8 +467,11 @@ def _assemble_and_master(
                 shutil.copy2(tr["v1"], dst_v1)
             tr["v1"] = str(dst_v1.resolve())
         if tr.get("v2") and Path(tr["v2"]).is_file():
-            # Keep transparent overlay path if present, otherwise V1 composite clip in project_media stays online
-            tr["v2"] = str(Path(tr["v2"]).resolve())
+            # 透明叠加轨也拷进 project_media：它原来在 _studio_cache 里，删了缓存工程的 V2 就离线了
+            dst_v2 = proj_media_dir / Path(tr["v2"]).name
+            if Path(tr["v2"]).resolve() != dst_v2.resolve():
+                shutil.copy2(tr["v2"], dst_v2)
+            tr["v2"] = str(dst_v2.resolve())
         sc_cp["tracks"] = tr
         persisted_scenes.append(sc_cp)
 
@@ -434,11 +488,17 @@ def _assemble_and_master(
         if dst_bs.is_file():
             b_stem_p = dst_bs
 
+    # 没有分轨时工程退回整条母带：母带在 _studio_cache 里，同样拷进 project_media
+    master_for_proj = audio_wav
+    if v_stem_p is None and b_stem_p is None and audio_wav and Path(audio_wav).is_file():
+        master_for_proj = proj_media_dir / Path(audio_wav).name
+        shutil.copy2(audio_wav, master_for_proj)
+
     fcproj_path, fcproj_tracks = _try_build_fcproj(
         persisted_scenes,
         persisted_clips,
         durations,
-        audio_wav,
+        master_for_proj,
         out_dir / f"{slug}.fcproj",
         title=title,
         ratio=ratio,
@@ -453,6 +513,7 @@ def _assemble_and_master(
         "audio_master": str(audio_wav.resolve()) if audio_wav else None,
         "fcproj": fcproj_path,
         "fcproj_tracks": fcproj_tracks,
+        "fcproj_media": fcproj_media_report(Path(fcproj_path), out_dir) if fcproj_path else None,
     }
     manifest["audio"] = audio_info
     manifest["layout_issues"] = layout_issues
@@ -516,7 +577,7 @@ def _rescale_hypit_scene_timings(scene: Dict[str, Any], old_dur: float, new_dur:
             for k in ("t0", "t1", "at_s"):
                 if it.get(k) is not None:
                     it[k] = round(float(it[k]) * ratio_s, 3)
-            for sub_k in ("cards", "items", "cells"):
+            for sub_k in ("cards", "items", "cells", "tips"):
                 _scale_items(it.get(sub_k))
             if isinstance(it.get("right"), dict) and it["right"].get("t0") is not None:
                 it["right"]["t0"] = round(float(it["right"]["t0"]) * ratio_s, 3)
@@ -607,21 +668,50 @@ def _materialize_web_evidence(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dic
             url = str(item.get("url") or "").strip()
             sel = item.get("selector")
             hl = item.get("highlight_text")
+            ready = item.get("ready_selector")
+            timeout_ms = item.get("timeout_ms")
             dom = item.get("domain")
         else:
             url = str(item or "").strip()
-            sel, hl, dom = None, None, None
+            sel, hl, ready, timeout_ms, dom = None, None, None, None, None
         if not url.startswith(("http://", "https://")):
             continue
         out_png = ev_dir / f"web_evidence_{idx + 1:02d}.png"
         try:
-            res = capture_web_evidence(url, out_png, selector=sel, highlight_text=hl)
+            capture_kwargs = {"selector": sel, "highlight_text": hl}
+            if ready:
+                capture_kwargs["ready_selector"] = str(ready)
+            if timeout_ms is not None:
+                capture_kwargs["timeout_ms"] = int(timeout_ms)
+            res = capture_web_evidence(url, out_png, **capture_kwargs)
             if res.get("ok") and out_png.is_file():
                 captured.append({
                     "ok": True,
+                    "schema": res.get("schema") or "mediar.research-evidence/1",
+                    "source_type": res.get("source_type") or "webpage",
+                    "evidence_type": res.get("evidence_type") or "screenshot",
+                    "evidence_id": res.get("evidence_id") or "",
+                    "confidence": res.get("confidence") or "low",
+                    "confidence_basis": res.get("confidence_basis") or "capture_completeness",
                     "url": url,
                     "img": str(out_png.resolve()),
                     "domain": dom or res.get("domain") or url,
+                    "title": res.get("title") or "",
+                    "final_url": res.get("final_url") or res.get("url") or url,
+                    "canonical_url": res.get("canonical_url") or (res.get("source") or {}).get("canonical_url") or "",
+                    "retrieved_at": res.get("retrieved_at") or "",
+                    "content_excerpt": res.get("content_excerpt") or "",
+                    "content_sha256": res.get("content_sha256") or (res.get("source") or {}).get("content_sha256"),
+                    "content_hash_scope": res.get("content_hash_scope") or "excerpt_4000_chars",
+                    "screenshot_sha256": res.get("screenshot_sha256") or (res.get("source") or {}).get("screenshot_sha256"),
+                    "warnings": list(res.get("warnings") or []),
+                })
+            else:
+                captured.append({
+                    "ok": False,
+                    "url": url,
+                    "error": "截图工具没有返回有效证据",
+                    "warnings": list(res.get("warnings") or []),
                 })
         except Exception as exc:
             captured.append({"ok": False, "url": url, "error": str(exc)})
@@ -661,6 +751,11 @@ def _materialize_web_evidence(spec: Dict[str, Any], work_dir: Path) -> Tuple[Dic
         ev["img"] = pick["img"]
         if not ev.get("domain"):
             ev["domain"] = pick["domain"]
+        ev.setdefault("evidence_id", pick.get("evidence_id") or "")
+        ev.setdefault("source_url", pick.get("final_url") or pick.get("url") or "")
+        ev.setdefault("canonical_url", pick.get("canonical_url") or "")
+        ev.setdefault("source_title", pick.get("title") or "")
+        ev.setdefault("evidence_confidence", pick.get("confidence") or "low")
         used_urls.add(pick["url"])
 
     fe_scenes = [sc for sc in spec_out.get("scenes") or [] if isinstance(sc, dict) and sc.get("template_id") in _HYPIT_FE_IDS]

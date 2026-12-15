@@ -108,11 +108,16 @@ def main():
     # 3. 按需目录
     plat = C.platform_key()
     home = Path(tempfile.mkdtemp(prefix="mediar_comp_"))
-    saved = {k: os.environ.get(k) for k in ("MEDIAR_HOME", "FILMCRAFT_CLI", "MEDIAR_EDITOR_CLI", "MEDIAR_FFMPEG_BIN", "FFMPEG_BIN")}
+    saved = {k: os.environ.get(k) for k in ("MEDIAR_HOME", "FILMCRAFT_CLI", "MEDIAR_EDITOR_CLI", "MEDIAR_FFMPEG_BIN", "FFMPEG_BIN", "MEDIAR_PLATFORM")}
     try:
         os.environ["MEDIAR_HOME"] = str(home)
-        for k in list(saved)[1:]:
+        for k in list(saved)[1:5]:
             os.environ.pop(k, None)
+        if plat and not C.platform_spec("ffmpeg", plat):
+            # 清单只填了清单里有包的平台（Linux 的包没批）。按需目录怎么摆、怎么找跟平台无关，
+            # 借清单里有的平台来摆假文件（开发版 MEDIAR_PLATFORM 指定平台），断言一条没改
+            plat = next(p for p in ("win-x64", "mac-arm64", "mac-x64") if C.platform_spec("ffmpeg", p))
+            os.environ["MEDIAR_PLATFORM"] = plat
         if plat is None:
             check("本机平台认不出，按需目录这一节跳过", True)
         else:
