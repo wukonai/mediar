@@ -255,12 +255,12 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
     #     Keep falling back to `@deepseek-ai/dsh` when running in an unpackaged development checkout.
     host_index = urjarvis / "apps" / "desktop-host" / "src" / "index.ts"
     host_txt = host_index.read_text("utf-8").replace("\r\n", "\n")
-    fs_imp_target = "import { delimiter, join } from 'node:path'\n"
     fs_imp_line = "import { existsSync, readFileSync } from 'node:fs'\n"
     if fs_imp_line not in host_txt:
-        if fs_imp_target not in host_txt:
+        m_imp = re.search(r"^import \{[^}]+\} from 'node:path'\n", host_txt, flags=re.M)
+        if not m_imp:
             raise RuntimeError("Could not locate node:path import in apps/desktop-host/src/index.ts")
-        host_txt = host_txt.replace(fs_imp_target, fs_imp_target + fs_imp_line, 1)
+        host_txt = host_txt[: m_imp.end()] + fs_imp_line + host_txt[m_imp.end() :]
     anchor_old = "  const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')\n"
     anchor_prev = (
         "  // Mediar: resolve from the runtime project manifest so pre-bundled @mediar/* bundles are loader-visible\n"
@@ -301,31 +301,31 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
     # 4d. Retire legacy dev bundle names in RETIRED_BUNDLES & hide built-in Mediar core bundles in Plugin Manager
     ob_bundles_path = urjarvis / "packages" / "util" / "official-bundles" / "src" / "bundles.ts"
     ob_bundles_txt = ob_bundles_path.read_text("utf-8").replace("\r\n", "\n")
-    retired_old = "  '@deepseek-ai/dsh-experimental-agent-team-profile',\n])"
-    retired_new = (
-        "  '@deepseek-ai/dsh-experimental-agent-team-profile',\n"
-        "  '@mediar/dsh-mediar-shell',\n"
-        "  '@mediar/dsh-mediar',\n"
-        "])"
-    )
     if "'@mediar/dsh-mediar'" not in ob_bundles_txt:
-        if retired_old not in ob_bundles_txt:
+        m_ret = re.search(r"(export const RETIRED_BUNDLES[^\n]*new Set\(\[\n[\s\S]*?)(\n\]\))", ob_bundles_txt)
+        if not m_ret:
             raise RuntimeError("Could not locate RETIRED_BUNDLES closing bracket in bundles.ts")
-        ob_bundles_path.write_text(ob_bundles_txt.replace(retired_old, retired_new, 1), encoding="utf-8", newline="\n")
+        ob_bundles_path.write_text(
+            ob_bundles_txt[: m_ret.start(2)]
+            + "\n  '@mediar/dsh-mediar-shell',\n  '@mediar/dsh-mediar',"
+            + ob_bundles_txt[m_ret.start(2) :],
+            encoding="utf-8",
+            newline="\n",
+        )
 
     ob_pm_path = urjarvis / "packages" / "util" / "official-bundles" / "src" / "plugin-manager.ts"
     ob_pm_txt = ob_pm_path.read_text("utf-8").replace("\r\n", "\n")
-    hidden_old = "  '@urjarvis/dsh-jarvis-bundle',\n])"
-    hidden_new = (
-        "  '@urjarvis/dsh-jarvis-bundle',\n"
-        "  '@mediar/urjarvis-mediar-shell',\n"
-        "  '@mediar/urjarvis-mediar',\n"
-        "])"
-    )
     if "'@mediar/urjarvis-mediar'" not in ob_pm_txt:
-        if hidden_old not in ob_pm_txt:
+        m_hid = re.search(r"(export const HIDDEN_BUNDLES[^\n]*new Set\(\[\n[\s\S]*?)(\n\]\))", ob_pm_txt)
+        if not m_hid:
             raise RuntimeError("Could not locate HIDDEN_BUNDLES closing bracket in plugin-manager.ts")
-        ob_pm_path.write_text(ob_pm_txt.replace(hidden_old, hidden_new, 1), encoding="utf-8", newline="\n")
+        ob_pm_path.write_text(
+            ob_pm_txt[: m_hid.start(2)]
+            + "\n  '@mediar/urjarvis-mediar-shell',\n  '@mediar/urjarvis-mediar',"
+            + ob_pm_txt[m_hid.start(2) :],
+            encoding="utf-8",
+            newline="\n",
+        )
 
     # 5. Apply video picker patch (0003-mediar-video-picker.patch) if not already applied
     picker_patch = ROOT / "shell" / "patches" / "0003-mediar-video-picker.patch"
