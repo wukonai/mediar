@@ -50,3 +50,6 @@ __pycache__/
 /mediarcut/target/
 /work/ten_types/frame_check/**/sheets/
 /work/ten_types/assets/
+/work/dm_upload/audit/sheets/
+/work/dm_upload/audit/ruler/*.sheet.jpg
+/work/dm_upload/out/*.jpg

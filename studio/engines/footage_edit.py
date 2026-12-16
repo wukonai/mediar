@@ -494,7 +494,11 @@ def _render_fe_13_vertical_shell_presenter(
     fps: int,
     grade_id: str,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """FE_13_vertical_shell_presenter: 9:16 dual-mode shell (upper 74% A-roll dock <-> lower live 30fps PiP)."""
+    """FE_13_vertical_shell_presenter：竖屏口播，主讲 ⇄ 证据视窗 + 主讲小圆窗两种形态。
+
+    主讲那一段默认铺满整个画面，大字卡直接压在画面下部；规格写 ``shell_layout: "dock"`` 时照原来的上下分区
+    （上 74% 主讲、下面一条深色点阵区放卡片）。
+    """
     p = dict(sc.get("props") or {})
     src = Path(p.get("src_media") or sc.get("bg_media") or "").expanduser().resolve()
     if not src.is_file():
@@ -503,8 +507,11 @@ def _render_fe_13_vertical_shell_presenter(
     dur = float(sc["duration_s"])
     norm_modes = _fe13_mode_rows(p.get("mode_segments"), dur, fps)
 
-    # 上面主讲的高度和模板里 FE_13 的版式一致（1080x1920 时 1420）
-    aroll_h = int(round(height * 0.74 / 2) * 2)
+    # 主讲画面的高度：铺满时是整个画面高；上下分区时和模板里的版式一致（1080x1920 时 1420）。
+    # 卡片那一条的上沿两种版式都在 74% 处，模板按 band_top 摆
+    layout = "dock" if str(p.get("shell_layout") or "").strip().lower() == "dock" else "full"
+    band_top = int(round(height * 0.74 / 2) * 2)
+    aroll_h = band_top if layout == "dock" else height
     # 放证据时主讲缩成贴边的小圆窗（位置、直径由规格的 shell_pip 给，成片像素；不给就放左下角）
     sp_raw = p.get("shell_pip") if isinstance(p.get("shell_pip"), dict) else {}
     try:
@@ -514,20 +521,45 @@ def _render_fe_13_vertical_shell_presenter(
     except (TypeError, ValueError):
         pip_size = max(64, int(round(width * 0.17 / 2)) * 2)
         pip_x, pip_y = int(round(width * 0.044)), int(round(height * 0.625))
+    # 圆窗里取主讲的哪一块：先把主讲缩到短边 = 圆窗直径 × zoom（默认 1.35：比圆窗宽一些再裁，取头肩；
+    # 近景自拍头已经很大时规格写 1.0，整个宽度都进圆窗），左右取正中；上下由 focus_y（圆窗中心占源画面高的比例）定：
+    # 规格给了照规格，没给从主讲画面自己找头顶（studio/clip_focus.head_window），找不到照原来的取法（贴上面一段）
+    try:
+        pip_zoom = max(1.0, min(2.5, float(sp_raw.get("zoom", 1.35))))
+    except (TypeError, ValueError):
+        pip_zoom = 1.35
+    face_w = max(pip_size, int(round(pip_size * pip_zoom / 2)) * 2)
+    focus_y, focus_src = None, "default"
+    if sp_raw.get("focus_y") is not None:
+        try:
+            focus_y, focus_src = max(0.0, min(1.0, float(sp_raw["focus_y"]))), "spec"
+        except (TypeError, ValueError):
+            focus_y = None
+    if focus_y is None and any(str(s.get("mode")) == "viewport_pip" for s in norm_modes):
+        size = clip_focus.probe_size(src)
+        if size:
+            win_frac = pip_size / (face_w * max(1.0, size[1] / size[0]))
+            found = clip_focus.head_window(src, win_frac=win_frac, src_size=size)
+            if found:
+                focus_y, focus_src = float(found["y"]), "head"
     p["_shell_geom"] = {
+        "layout": layout,
         "aroll_h": aroll_h,
+        "band_top": band_top,
         "pip_x": pip_x,
         "pip_y": pip_y,
         "pip_w": pip_size,
         "pip_h": pip_size,
         "pip_shape": "circle",
+        "pip_focus": {"y": None if focus_y is None else round(focus_y, 4), "from": focus_src, "zoom": round(pip_zoom, 3)},
     }
     p["_mode_segments"] = norm_modes
+    pip_crop_y = (f"max(0,(ih-{pip_size})*0.14)" if focus_y is None
+                  else f"round(max(0,min(ih-{pip_size},ih*{focus_y:.4f}-{pip_size}/2)))")
 
     seg_dir = work_dir / f"{sc['id']}_fe13"
     seg_dir.mkdir(parents=True, exist_ok=True)
     pip_mask = _circle_mask(seg_dir / f"pip_mask_{pip_size}.png", pip_size)
-    face_w = int(round(pip_size * 1.35 / 2)) * 2      # 圆窗取头肩：比圆窗宽一些再裁
     seg_paths: List[Path] = []
     for idx, seg in enumerate(norm_modes):
         a, mode, n_frames = float(seg["t0"]), str(seg["mode"]), int(seg["frames"])
@@ -538,7 +570,7 @@ def _render_fe_13_vertical_shell_presenter(
             fc = (
                 f"color=c=#111318:s={width}x{height}:r={fps}:d={seg_d:.3f}[bg];"
                 f"[0:v]fps={fps}:start_time=0,scale={face_w}:{face_w}:force_original_aspect_ratio=increase,"
-                f"crop={pip_size}:{pip_size}:'(iw-{pip_size})/2':'max(0,(ih-{pip_size})*0.14)',setsar=1,format=rgba[pa];"
+                f"crop={pip_size}:{pip_size}:'(iw-{pip_size})/2':'{pip_crop_y}',setsar=1,format=rgba[pa];"
                 f"[1:v]format=gray[pm];[pa][pm]alphamerge[pip];"
                 f"[bg][pip]overlay={pip_x}:{pip_y}:shortest=1,format=yuv420p[v]"
             )

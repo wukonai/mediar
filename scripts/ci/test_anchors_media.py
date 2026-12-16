@@ -731,6 +731,75 @@ def test_loop_crossfade(tmp: Path):
     check("素材够长时不加工（不生成加长版）", len(lumas(out2)) == 45 and not (tmp / "loop_out2_looped.mp4").exists(), "")
 
 
+def test_pip_head_framing(tmp: Path):
+    """竖屏口播缩成小圆窗时圆窗里要是头：头在画面中段（近景自拍，头顶上面一大截墙）时，原来贴上面一段取，圆里只剩头顶。"""
+    if not HAVE_FFMPEG:
+        return skip("小圆窗按头顶取景", "没有 ffmpeg")
+    from studio import clip_focus
+    from studio.engines import footage_edit
+    d = tmp / "pip_head"
+    d.mkdir()
+    low = d / "head_low.mp4"           # 「头」是一块白方块，在画面 44%–70% 高度上微微动，上面是不动的深灰墙
+    _box_clip(low, 360, 640, "120+20*sin(t*3)", "290+12*cos(t*3)", box=(120, 160))
+    pan = d / "pan_v.mp4"              # 整幅画面都在动（镜头在摇）：说明不了头在哪儿
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=360x1280:r=30:d=6",
+                                         "-vf", "crop=360:640:0:'t*120',format=yuv420p", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(pan)]), check=True)
+    still = d / "still.png"
+    ffmpeg_compat.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=360x640", "-frames:v", "1", str(still)], check=True)
+
+    w = 0.42
+    r = clip_focus.head_window(low, win_frac=w)
+    check("圆窗取景：头顶找在白块上沿附近（0.40–0.48），窗口中心让头顶贴着窗口上沿往下一点",
+          bool(r and 0.40 <= r["head_top"] <= 0.48 and abs(r["y"] - (r["head_top"] - 0.06 * w + w / 2)) < 0.01), str(r))
+    check("圆窗取景：整幅画面都在动时不猜（None）", clip_focus.head_window(pan, win_frac=w) is None)
+    check("圆窗取景：静止的图片不猜（None）", clip_focus.head_window(still, win_frac=w) is None)
+
+    def render(tag: str, shell_pip: dict):
+        work = d / tag
+        work.mkdir()
+        sc = {"id": tag, "duration_s": 1.0, "props": {"src_media": str(low), "shell_pip": shell_pip,
+                                                     "mode_segments": [{"t0": 0.0, "t1": 1.0, "mode": "viewport_pip"}]}}
+        out, props = footage_edit._render_fe_13_vertical_shell_presenter(sc, work, width=540, height=960, fps=30, grade_id="none")
+        g = props["_shell_geom"]
+        c = (g["pip_x"] + g["pip_w"] // 2 - 8, g["pip_y"] + g["pip_h"] // 2 - 8, 16, 16)
+        return g, _mean_luma(out, 15, c)
+
+    g_auto, lum_auto = render("auto", {})
+    check("圆窗取景出片：没给 focus_y 时按头顶取，圆心落在白块上", g_auto["pip_focus"]["from"] == "head" and lum_auto > 180, f"{g_auto} {lum_auto}")
+    g_top, lum_top = render("spec_top", {"focus_y": 0.2})
+    check("圆窗取景出片：规格给了 focus_y 照规格（取上面一段时圆心是墙）", g_top["pip_focus"] == {"y": 0.2, "from": "spec", "zoom": 1.35} and lum_top < 60,
+          f"{g_top} {lum_top}")
+    g_z, _ = render("zoom", {"zoom": 1.0})
+    check("圆窗取景出片：规格的 zoom 照用（近景写 1.0，整个宽度进圆窗）", g_z["pip_focus"]["zoom"] == 1.0 and g_z["pip_focus"]["from"] == "head", str(g_z))
+
+
+def test_vertical_shell_full_layout(tmp: Path):
+    """竖屏口播主讲那一段默认铺满整个画面（底下不再空着一条深色区）；规格写 shell_layout="dock" 才是原来的上下分区。"""
+    if not HAVE_FFMPEG:
+        return skip("竖屏口播主讲铺满", "没有 ffmpeg")
+    from studio.engines import footage_edit
+    d = tmp / "fe13_layout"
+    d.mkdir()
+    src = d / "presenter_gray.mp4"     # 主讲画面是一整块中灰（亮度约 128），和底色 #111318 分得开
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:size=270x480:rate=30:duration=2",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)]), check=True)
+    bottom = (8, 760, 524, 190)        # 540x960 成片里 79%–99% 高那一条（原来的卡片区）
+
+    def render(tag: str, extra: dict):
+        work = d / tag
+        work.mkdir()
+        sc = {"id": tag, "duration_s": 1.0, "props": {"src_media": str(src), **extra}}
+        out, props = footage_edit._render_fe_13_vertical_shell_presenter(sc, work, width=540, height=960, fps=30, grade_id="none")
+        return props["_shell_geom"], _mean_luma(out, 10, bottom)
+
+    g_full, lum_full = render("full", {})
+    check("竖屏口播默认主讲铺满：画面底下那一条也是主讲画面，卡片那一条的上沿记在 band_top（74%）",
+          g_full["layout"] == "full" and g_full["aroll_h"] == 960 and g_full["band_top"] == 710 and 100 < lum_full < 160, f"{g_full} {lum_full}")
+    g_dock, lum_dock = render("dock", {"shell_layout": "dock"})
+    check("规格写 shell_layout=dock：照原来的上下分区，下面一条是深色底",
+          g_dock["layout"] == "dock" and g_dock["aroll_h"] == 710 and g_dock["band_top"] == 710 and lum_dock < 40, f"{g_dock} {lum_dock}")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="mediar_anchor_test_"))
     try:
@@ -746,6 +815,8 @@ def main() -> int:
         test_clip_black_guard(tmp)
         test_fe21_shot_plan(tmp)
         test_subject_framing(tmp)
+        test_pip_head_framing(tmp)
+        test_vertical_shell_full_layout(tmp)
         test_loop_crossfade(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

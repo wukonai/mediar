@@ -208,8 +208,22 @@ def detect(text: str) -> Dict[str, Any]:
         secs = _num(s.group(1))
     if secs:
         out["duration_s"] = round(float(secs), 1)
-        out["duration"] = "short" if secs <= 90 else ("mid" if secs <= 360 else "long")
+        out["duration"] = _duration_bucket(secs)
     return out
+
+
+def _duration_bucket(secs: float) -> str:
+    return "short" if secs <= 90 else ("mid" if secs <= 360 else "long")
+
+
+def _mmss(secs: float) -> str:
+    s = int(round(float(secs)))
+    return f"{s} 秒" if s < 60 else (f"{s // 60} 分钟" if s % 60 == 0 else f"{s // 60} 分 {s % 60} 秒")
+
+
+# 素材里有录好的口播（主讲视频 / 配音）时：稿子只是它的文字稿，声音和长度都由录音定，这两项不问、也不套上次的偏好
+RECORDING_KINDS = ("talking_head", "voiceover")
+RECORDING_FIXED = ("voice", "duration")
 
 
 def _media_kinds(media_inputs: Any) -> List[str]:
@@ -328,6 +342,7 @@ SLOTS: Dict[str, Dict[str, Any]] = {
         "options": [("short", "1 分钟以内"), ("mid", "3–5 分钟"), ("long", "8–15 分钟")],
         "recommend": lambda iv: "short" if _slot_value(iv, "platform") == "vertical" else "mid",
         "custom": "直接写，比如「两分半」",
+        "applies": lambda iv: _slot_value(iv, "source") != "recorded",   # 录好了就是录音那么长
     },
     "audience": {
         "stage": "brief", "label": "给谁看", "pref": True,
@@ -499,8 +514,12 @@ def _val(v: Any, iv: Dict[str, Any]) -> Any:
 
 def start(request: str = "", *, script: Optional[str] = None, media_inputs: Any = None,
           platform: Optional[str] = None, duration_s: Optional[float] = None, stage: str = "brief",
-          context: Optional[Dict[str, Any]] = None, topic: Optional[str] = None) -> Dict[str, Any]:
+          context: Optional[Dict[str, Any]] = None, topic: Optional[str] = None,
+          media_duration_s: Optional[float] = None) -> Dict[str, Any]:
     """开一次新访谈：先从创作者的话、稿子、素材里把说清了的项填上，再用偏好补上次选过的。
+
+    素材里有录好的口播（主讲视频 / 配音）时，口播来源定成「录好的」，不问声音；时长按 media_duration_s（录音量出来的长度）
+    定，量不出来也不问（成片就是录音那么长）；这两项都不套上次的偏好。创作者自己说了时长（duration_s 或话里）以他说的为准。
 
     context 带进这一阶段的确认题（比如 summary 里的「上期复盘要改的一件事」），创作者确认时看得到。
     topic 是选题库里定了要做的那一句：创作者这次没说讲什么时用它当主题，不再问一遍；他说了就以他说的为准。
@@ -523,18 +542,27 @@ def start(request: str = "", *, script: Optional[str] = None, media_inputs: Any 
                          ("horizontal" if p in ("bilibili", "youtube") else None))
     if duration_s:
         found["duration_s"] = float(duration_s)
-        found.setdefault("duration", "short" if duration_s <= 90 else ("mid" if duration_s <= 360 else "long"))
-    if sc:
+        found.setdefault("duration", _duration_bucket(duration_s))
+    recorded = any(k in kinds for k in RECORDING_KINDS)
+    if sc and not recorded:
         found["source"] = "script"
-    elif any(k in kinds for k in ("talking_head", "voiceover")):
-        found["source"] = "recorded"
     for slot, value in found.items():
         if slot == "duration_s":
             iv["duration_s"] = value
         elif value and slot in SLOTS:
             _fill(iv, slot, value, src="said")
+    if recorded and "source" not in iv["slots"]:
+        # 录好的口播：给了稿子也只是它的文字稿；声音就是录音里的，长度就是录音的长度
+        _fill(iv, "source", "recorded", src="media")
+        if "duration" not in iv["slots"] and media_duration_s and float(media_duration_s) > 0:
+            secs = round(float(media_duration_s), 1)
+            iv["duration_s"] = secs
+            _fill(iv, "duration", _duration_bucket(secs), src="media", label=f"按录好的长度（{_mmss(secs)}）")
+    fixed = RECORDING_FIXED if _slot_value(iv, "source") == "recorded" else ()
     prefs = load_preferences().get("slots") or {}
     for slot, spec in SLOTS.items():
+        if slot in fixed:
+            continue
         if spec.get("pref") and slot not in iv["slots"] and isinstance(prefs.get(slot), dict) and prefs[slot].get("value"):
             pv = prefs[slot]
             _fill(iv, slot, pv["value"], src="preference", text=pv.get("text"))
@@ -1087,7 +1115,8 @@ def _say(iv: Dict[str, Any], q: Dict[str, Any], n: int) -> str:
     return "\n".join(lines)
 
 
-_FROM = {"said": "你说的", "answer": "你选的", "preference": "上次的偏好", "recommended": "按推荐", "topic_card": "选题库里定的"}
+_FROM = {"said": "你说的", "answer": "你选的", "preference": "上次的偏好", "recommended": "按推荐", "topic_card": "选题库里定的",
+         "media": "看你给的素材"}
 
 
 def _shown(rec: Dict[str, Any]) -> str:

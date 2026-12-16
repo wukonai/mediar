@@ -86,6 +86,33 @@ def probe_media(path: Any) -> Dict[str, Any]:
     return out
 
 
+RECORDING_KEYS = ("talking_head", "voiceover")
+
+
+def recording_seconds(media_inputs: Any) -> Optional[float]:
+    """录好的口播（主讲视频 / 配音）有多长：先量文件，量不出来用逐词时间里最后一个字的结束。
+
+    没给录音、或者都量不出来返回 None。访谈用它把「时长」定成录音的长度（成片跟着录音走，不用再问）。
+    """
+    if not isinstance(media_inputs, dict):
+        return None
+    recs = [media_inputs.get(k) for k in RECORDING_KEYS if media_inputs.get(k) not in (None, "", [], {})]
+    if not recs:
+        return None
+    for src in recs:
+        d = probe_media(src).get("duration_s")
+        if d:
+            return float(d)
+    words = load_words(media_inputs.get("words")) if media_inputs.get("words") else None
+    ends = []
+    for w in words or []:
+        try:
+            ends.append(float(w.get("end", w.get("t1", w.get("start", w.get("t0")))) or 0.0))
+        except (TypeError, ValueError):
+            continue
+    return round(max(ends), 3) if ends and max(ends) > 0 else None
+
+
 # ---------------------------------------------------------------------------
 # 口播的时间：逐词 JSON、字幕文件
 # ---------------------------------------------------------------------------
