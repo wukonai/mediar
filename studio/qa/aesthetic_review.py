@@ -73,8 +73,9 @@ def _measure_scene_lumas(video_path: Path, timestamps: List[float], *, border_on
     if not timestamps:
         return {}
     lumas: List[float] = []
+    idx_of: List[int] = []  # 每个量到的亮度是第几个取样点（取不到的点跳过，序号不挪）
     W_S, H_S = 64, 36
-    for t in timestamps:
+    for k_t, t in enumerate(timestamps):
         try:
             r = ffmpeg_compat.run(
                 [
@@ -99,8 +100,10 @@ def _measure_scene_lumas(video_path: Path, timestamps: List[float], *, border_on
                     lumas.append(round(sum(ring) / max(1, len(ring)), 1))
                 else:
                     lumas.append(round(sum(raw) / len(raw), 1))
+                idx_of.append(k_t)
             elif r.returncode == 0 and raw:
                 lumas.append(round(sum(raw) / len(raw), 1))
+                idx_of.append(k_t)
         except Exception:
             continue
     if not lumas:
@@ -110,7 +113,7 @@ def _measure_scene_lumas(video_path: Path, timestamps: List[float], *, border_on
     luma_med = round((sorted_l[mid - 1] + sorted_l[mid]) / 2.0, 1) if len(sorted_l) % 2 == 0 else sorted_l[mid]
     diffs = [round(abs(lumas[i + 1] - lumas[i]), 1) for i in range(len(lumas) - 1)]
     jump_pairs = [
-        [i + 1, i + 2, d]
+        [idx_of[i] + 1, idx_of[i + 1] + 1, d]
         for i, d in enumerate(diffs)
         if d >= 95.0
     ]
@@ -139,6 +142,14 @@ def _measure_static_ratio(video_path: Path, sample_fps: float = 2.0) -> Dict[str
     )
     txt = r.stderr or ""
     durs = [float(x) for x in re.findall(r"freeze_duration:\s*(\d+(?:\.\d+)?)", txt)]
+    # 一直停到片尾的那段 freezedetect 只报 freeze_start、不报时长：按片长补上
+    starts = [float(x) for x in re.findall(r"freeze_start:\s*(\d+(?:\.\d+)?)", txt)]
+    ends = re.findall(r"freeze_end:\s*\d", txt)
+    if len(starts) > len(ends):
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+        if m:
+            total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+            durs.append(max(0.0, total - starts[-1]))
     total_freeze_s = sum(durs)
     max_freeze_s = max(durs, default=0.0)
     return {

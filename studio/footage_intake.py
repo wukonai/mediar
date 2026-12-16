@@ -827,10 +827,16 @@ def prepare_user_footage(
         recommended_media_inputs["broll_clips"] = existing_b + [b["path"] for b in broll_videos]
     if images:
         recommended_media_inputs["evidence_images"] = [{"img": im["path"], "title": im["name"]} for im in images]
-    if cues:
+    # 只有真时间（字幕文件、语音识别）才交给规划；按稿子估的时间不算，交出去会被当成真的，
+    # 也挡住了 plan_video 在本机转写（没有时间时它会自己转写）
+    if cues and timing_source in ("srt", "asr"):
         recommended_media_inputs["srt_segments"] = [
-            {"start": float(c.get("start_s", 0.0)), "end": float(c.get("end_s", 0.0)), "text": str(c.get("text") or "")}
-            for c in cues[:120]
+            {
+                "start": float(c.get("start", c.get("start_s", 0.0)) or 0.0),
+                "end": float(c.get("end", c.get("end_s", 0.0)) or 0.0),
+                "text": str(c.get("text") or ""),
+            }
+            for c in cues
             if str(c.get("text") or "").strip()
         ]
 

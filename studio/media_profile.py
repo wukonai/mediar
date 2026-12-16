@@ -207,6 +207,20 @@ def _path_of(item: Any) -> Any:
     return item
 
 
+def _as_list(v: Any) -> List[Any]:
+    """列表键只给了一条（一个路径、一个 {img, …}）时当成一条的列表，不按字符拆开。"""
+    if isinstance(v, (str, os.PathLike, dict)):
+        return [v]
+    return list(v)
+
+
+def _segments_have_time(segs: Any) -> bool:
+    try:
+        return sum(max(0.0, float(x.get("end") or 0) - float(x.get("start") or 0)) for x in segs if isinstance(x, dict)) > 0.05
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def _attach_timing(out: Dict[str, Any], *, script_given: bool = False) -> None:
     """把口播的时间读进 ``words`` / ``srt_segments``：创作者给了文件路径就读那个，没给就看声音素材旁边有没有同名的；
     都没有时用本机语音识别转写（``studio/transcribe.py``，拆参考视频扩展）。
@@ -315,12 +329,15 @@ def describe_media_inputs(media_inputs: Any, *, script_given: bool = False) -> A
         out["voiceover"] = _describe(out["voiceover"])
     for key in _VIDEO_LISTS:
         if out.get(key):
-            out[key] = [_describe(x) for x in list(out[key])]
+            out[key] = [_describe(x) for x in _as_list(out[key])]
     for key in _IMAGE_LISTS:
         if out.get(key):
-            out[key] = [_describe(x, path_key="img") for x in list(out[key])]
+            out[key] = [_describe(x, path_key="img") for x in _as_list(out[key])]
     if out.get("illustrations"):
-        out["illustrations"] = [_describe(x, path_key="img") for x in list(out["illustrations"])]
+        out["illustrations"] = [_describe(x, path_key="img") for x in _as_list(out["illustrations"])]
+    if out.get("srt_segments") and not _segments_have_time(out["srt_segments"]):
+        # 时间全是 0（老版本整理素材给的）：当成没有时间，让下面去读字幕文件或转写；文字还给云端当分句参考
+        out["srt_segments_untimed"] = out.pop("srt_segments")
     _mark_illustrations(out)
     _attach_timing(out, script_given=script_given)
     if not out.get("primary_ratio"):
@@ -430,12 +447,46 @@ def restore_handles(node: Any, mapping: Dict[str, str]) -> Any:
     if not mapping:
         return node
     if isinstance(node, dict):
-        return {k: restore_handles(v, mapping) for k, v in node.items()}
+        # 键也可能是句柄（clip_about 这种按文件记的表）
+        return {(mapping.get(k, k) if isinstance(k, str) and k.startswith(HANDLE_PREFIX) else k): restore_handles(v, mapping) for k, v in node.items()}
     if isinstance(node, list):
         return [restore_handles(x, mapping) for x in node]
     if isinstance(node, str) and node.startswith(HANDLE_PREFIX):
         return mapping.get(node, node)
     return node
+
+
+def paths_to_handles(node: Any) -> Tuple[Any, Dict[str, str]]:
+    """规格里凡是本机已有文件的绝对路径（值或键）都换成句柄：出片前发给云端整理规格时，目录结构不出本机。"""
+    mapping: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+
+    def conv(v: str) -> str:
+        if not v or len(v) > 4096 or v.startswith(HANDLE_PREFIX) or "://" in v:
+            return v
+        try:
+            p = Path(v).expanduser()
+            if not p.is_absolute() or not p.is_file():
+                return v
+        except (OSError, ValueError):
+            return v
+        key = str(p)
+        if key not in seen:
+            h = f"{HANDLE_PREFIX}{len(seen) + 1}/{p.name}"
+            seen[key] = h
+            mapping[h] = v
+        return seen[key]
+
+    def walk(n: Any) -> Any:
+        if isinstance(n, dict):
+            return {(conv(k) if isinstance(k, str) else k): walk(v) for k, v in n.items()}
+        if isinstance(n, (list, tuple)):
+            return [walk(x) for x in n]
+        if isinstance(n, str):
+            return conv(n)
+        return n
+
+    return walk(node), mapping
 
 
 def asset_names(media_inputs: Any) -> List[str]:

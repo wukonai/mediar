@@ -9,10 +9,10 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 
 ## 零、红线
 
-0. **先访谈再动手**：做新片子先 `interview(action="start", request=创作者的原话, …)`，一次一道题（三个具体选项 + 「其他：自己说」），开工前这一段确认了才规划；规划完、出片后、写完稿子都还要问（细则读技能 `mediar-interview`）。`plan_video` / `render_engine_a` / `render_engine_s` 没确认对应阶段时返回 `[interview_required]` 和该问的那道题：把题问创作者，不要绕过。
-1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。当前生产通道走 `check_script` → `plan_video(engine="engine_a"|"engine_s")` → `configure_brand` → `render_engine_a` / `render_engine_s`（`FE_12–FE_21` / `create_video` 已临时关闭，质量优化后再开放）。
+0. **先访谈再动手**：做新片子先 `interview(action="start", request=创作者的原话, …)`，一次一道题（三个具体选项 + 「其他：自己说」），开工前这一段确认了才规划；规划完、出片后、写完稿子都还要问（细则读技能 `mediar-interview`）。`plan_video` / `create_video` / `render_engine_a` / `render_engine_s` 没确认对应阶段时返回 `[interview_required]` 和该问的那道题：把题问创作者，不要绕过。
+1. **不手画画面**：不用 `PIL / ImageDraw / ffmpeg drawtext` 拼静态卡片。默认通道走 `check_script` → `plan_video` → `create_video`（逐词导演出一个 `FE_12–FE_21` 场景的 `draft_spec`）；创作者点名要引擎 A / 引擎 S 时才走 `plan_video(engine="engine_a"|"engine_s")` → `configure_brand` → `render_engine_a` / `render_engine_s`。
 2. **画面跟着口播走，不拿无关素材凑**：画面要的是和这句口播对得上的证据（官网截图、真实数据图、实物照片、录屏、口播视频本身）。缺证据时看 `plan_video` 返回的 `asset_requests` 去找创作者要，或用 `capture_web_evidence` 截官网，不要拿风景、空镜、讲座片段充数。AI 生成的示意图只画比喻、概念和道具（见第四节），不能顶替证据。
-3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`render_engine_s` / `render_engine_a` / `review_video` 返回的审片总览图要看一遍再交付。
+3. **先看节拍表再出片，出完看图验收**：`plan_video` 返回的 `beat_sheet` 要看一遍再出片；`create_video` / `render_engine_s` / `render_engine_a` / `review_video` 返回的审片总览图要看一遍再交付。
 4. **品牌 Slogan 与 UI 配色先向创作者确认**：使用引擎 S 或引擎 A 写稿、编排或出片前，必须先调 `configure_brand(action="get")` 检查是否已确认创作者专属品牌档案；未确认时，必须先向创作者询问并确认「频道名 / 片尾 Slogan」、「要不要开场口播身份句（或纯内容模式）」以及「UI 配色主题（`obsidian_gold` / `cobalt_tech` / `crimson_press` / `emerald_quant` / `violet_studio` / `signal_orange`）或自定义品牌 HEX 主色」，经创作者本人确认后调 `configure_brand(action="set", ...)` 保存（一次确认长期复用）。绝不擅自套用固定配色或默认口号。
 
 ## 一、流程
@@ -26,8 +26,9 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
    - 风格：创作者点名要某种风格时，先 `list_creator_presets_96(query=...)` 查到 `preset_id`，当 `creator_id` 传；没点名就让 `plan_video` 按素材形态和稿子自己选（结果里 `style_preset_96.why_selected` 写着为什么）。
    - 口播的时间：给 `words`（逐词时间）或 `srt`；都没有时本机用语音识别转写口播（要装「拆参考视频」扩展 research，文件不上传）。没装或转不了时 `warnings` 里写着原因和怎么装，时间按字数估；不想转写写 `media_inputs.transcribe=false`。
    - 没有口播稿、也转写不出来时返回 `needs_script=true`：向创作者要稿子，不要自己编内容。
-3. **看节拍表、问「规划后」（`beat_sheet` + 结果里的 `interview`）**：规划结果里的 `interview` 是规划后这一段的题（缺的素材怎么补、品牌没配过时的主色 / 身份句 / 片尾、按不按这份规划出片），问完确认了才能出片。默认走引擎 A（45 套全模态模板，输出 `engine_a_spec.json`），也可显式指定 `engine="engine_s"`（40 个意图组件，输出 `engine_s_spec.json`）。`FE_12–FE_21` 原语通道（`create_video` / `preview_video_frames` / `rerender_scene`）当前临时关闭，质量优化后再开放。
-4. **品牌确认与出片（`configure_brand` → `render_engine_a` / `render_engine_s`）**：品牌在访谈「规划后」那一段问过就已经存好；没问过先调 `configure_brand(action="get")`；确认品牌配色与 Slogan 后，配合 `case_dir` 调 `render_engine_a` 或 `render_engine_s` 产出 1080p 双画幅 MP4、可编辑 `.fcproj`、全栈 QA 报告和审片总览图。
+3. **看节拍表、问「规划后」（`beat_sheet` + 结果里的 `interview`）**：规划结果里的 `interview` 是规划后这一段的题（缺的素材怎么补、品牌没配过时的主色 / 身份句 / 片尾、按不按这份规划出片），问完确认了才能出片。默认出的是 `draft_spec`（一个 `FE_12–FE_21` 场景，见第三节），交给 `create_video`；显式指定 `engine="engine_a"`（输出 `engine_a_spec.json`）或 `engine="engine_s"`（输出 `engine_s_spec.json`）才走老引擎。
+   - 声音从哪来：`media_inputs` 里有录好的口播（`talking_head` / `voiceover`）就用原声，绝不换成 AI 配音；只有稿子、没有录音时，先按访谈里定的声音问清要不要配音、用哪个服务（`list_providers`），要的话在 `draft_spec` 上加 `tts`（服务配置）再 `create_video`，或先 `synthesize_voice` 出音频再当 `voiceover` 交给 `plan_video`；创作者自己录就等他录好再规划。
+4. **出片（`create_video`；老引擎是 `configure_brand` → `render_engine_a` / `render_engine_s`）**：`create_video` 带上 `interview_id`，出 1080p MP4、混音母带、多轨 `.fcproj`、审片总览图和质检。老引擎：品牌在访谈「规划后」那一段问过就已经存好；没问过先调 `configure_brand(action="get")`；确认品牌配色与 Slogan 后，配合 `case_dir` 调 `render_engine_a` 或 `render_engine_s` 产出 1080p 双画幅 MP4、可编辑 `.fcproj`、全栈 QA 报告和审片总览图。
 5. **验收和小改**：看审片总览图，再问结果里 `interview` 那道「这一版怎么样」；引擎 S 增量微调可复用已渲舞台（`reuse_stages=True`），需要重写文稿或换构图结构时调整规格后重渲。
 6. **封面（`create_cover` / `check_cover`）**：8–12 字有冲突感的主标题，多比例出图，上线前 `check_cover`。
 7. **发布包（`create_publish_pack`）**：3 个候选标题（第一个是主标题）、简介、5–8 个标签，生成工作区 `publish/` 下的「发布包.md」。先修完 `fails` 再重跑；`warns` 里写「以后台为准」的提醒创作者自己核对。只出文字，不登录、不上传、不代发。
@@ -53,18 +54,18 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 
 ## 三、原语（`FE_12`–`FE_21`）
 
-规划会从这十种里选一种，按口播逐句往里填画面，不用你手挑：
+规划会按素材形态和稿子从下面选一种，按口播逐句往里填画面，不用你手挑（`FE_19` 不自动选，见那一行）：
 
 - `FE_12_evidence_over_presenter`：横屏真人口播，证据图、数据卡、关键词按口播浮出，主讲缩成边上的小圆窗；
 - `FE_13_vertical_shell_presenter`：竖屏口播，主讲铺满画面，大字卡压在画面下部，常驻标题和章节条；放证据时主讲缩成贴边的小圆窗（规格写 `shell_layout: "dock"` 是上面主讲、下面一条深色区放卡片的上下分区）；
 - `FE_14_whiteboard_progressive`：知识白板 / 黑板，一步步写出来；
 - `FE_15_meme_essay_stream`：纯配音、黑底大字硬切的锐评，证据盖章；
-- `FE_16_cinema_letterbox_commentary`：宽银幕黑边的影视解说；
+- `FE_16_cinema_letterbox_commentary`：宽银幕黑边的影视解说（要有实拍 / 影视片段素材）；
 - `FE_17_screen_demo_zoom`：录屏多点放大、光标波纹、快捷键提示；
-- `FE_18_product_spec_compare`：双品对比、跑分柱状图、参数面板；
-- `FE_19_tactics_telestrator`：赛事定格画线、战术板；
+- `FE_18_product_spec_compare`：双品对比、跑分柱状图、参数面板（要给了 `compare_media_a` 和 `compare_media_b`）；
+- `FE_19_tactics_telestrator`：赛事定格画线、战术板；规划不会自动选它，只有你在规格里写了 `tactics_config`（站位、跑位线）时才用；
 - `FE_20_dual_speaker_podcast`：双机位 / 双声道对谈，说话的人高亮；
-- `FE_21_cinematic_vlog_coach`：跟练清单和倒计时、竖排题签、旅行遥测。
+- `FE_21_cinematic_vlog_coach`：跟练清单和倒计时、竖排题签、旅行遥测（要有实拍素材）。
 
 ## 四、示意图（AI 生成，按张收费）
 

@@ -225,6 +225,17 @@ def encode_piece(src: Path, frames: int, g: Dict, out: Path, ss: float = 0.0, pr
     _sh(cmd)
 
 
+class ClipsShort(RuntimeError):
+    """实拍素材不够：clips.json 里能用的（文件在、够长、互不重复）都用完了。是素材的问题，不是程序出错。"""
+
+    def __init__(self, ratio: str, used: int, total: int, need_s: float):
+        self.ratio, self.used, self.total, self.need_s = ratio, used, total, round(need_s, 2)
+        super().__init__(
+            f"[{ratio}] 实拍素材不够：clips.json 里能用的 {used}/{total} 条都用过了，"
+            f"下一个实拍镜头还要一条至少 {self.need_s} 秒、没用过的素材"
+        )
+
+
 class ClipPicker:
     def __init__(self, case_dir: Path, clips: List[Dict], ratio: str, max_upscale: float):
         self.case_dir, self.clips, self.ratio, self.max_up = case_dir, clips, ratio, max_upscale
@@ -261,7 +272,7 @@ class ClipPicker:
             up = cover_upscale(probe_wh(self._path(c)), self.ratio)
             self.degraded.append({"clip_id": c["id"], "upscale": round(up, 3)})
             return {**c, "_mode": "cover", "_upscale": round(up, 3)}
-        raise RuntimeError(f"[{self.ratio}] ran out of unique clips ({len(self.used)}/{len(self.clips)})")
+        raise ClipsShort(self.ratio, len(self.used), len(self.clips), min_frames / FPS)
 
 
 def _find_cue(text: str, cue: str, start_from: int, occurrence: int = 1) -> int:
@@ -273,6 +284,18 @@ def _find_cue(text: str, cue: str, start_from: int, occurrence: int = 1) -> int:
         frm = pos + 1
     if pos < 0 and start_from > 0:
         pos = text.find(cue)
+    if pos < 0:
+        # 稿子里的 % · $ ℃ 这类符号对齐时不念、不进逐字时间：只按念出来的字（汉字、字母、数字）再找一次
+        keep = [k for k, ch in enumerate(text) if ch.isalnum()]
+        flat = "".join(text[k] for k in keep)
+        needle = "".join(ch for ch in cue if ch.isalnum())
+        if needle:
+            start_clean = sum(1 for k in keep if k < start_from)
+            p = flat.find(needle, start_clean)
+            if p < 0:
+                p = flat.find(needle)
+            if p >= 0:
+                pos = keep[p]
     return pos
 
 

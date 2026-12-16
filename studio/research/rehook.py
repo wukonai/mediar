@@ -44,10 +44,13 @@ def offline_rehook_fallback(
     pts = [MIN_START_S] + [t for t in at if t <= end] + [end]
     out: List[Dict[str, Any]] = []
     for a_s, b_s in zip(pts, pts[1:]):
-        if b_s - a_s <= 1.5 * interval or not (float(start_s) <= a_s < win_end):
+        # 只看一段时：这段空档和窗口有重叠就报，建议的位置落在窗口里
+        if b_s - a_s <= 1.5 * interval or not (a_s < win_end and b_s > float(start_s)):
             continue
-        want = a_s + interval
-        near = min(subs, key=lambda x: abs(float(x["start_s"]) - want))
+        lo, hi = max(a_s, float(start_s)), min(b_s, win_end)
+        want = min(max(a_s + interval, lo), hi)
+        inside = [x for x in subs if lo <= float(x["start_s"]) <= hi] or subs
+        near = min(inside, key=lambda x: abs(float(x["start_s"]) - want))
         out.append({
             "kind": "rehook",
             "at_s": round(float(near["start_s"]), 3),

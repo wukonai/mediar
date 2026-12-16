@@ -327,7 +327,8 @@ def build_caption_cues(
                     d = clean_display_cue_text(str(u["display"]))
                     if not d:
                         continue
-                    if parts and ord(parts[-1][-1]) < 128 and ord(d[0]) < 128:
+                    # 英文词之间要空格；数字和数字之间不要（「75%」去掉不念的 % 以后是 7、5 两个字，不能显示成「7 5」）
+                    if parts and ord(parts[-1][-1]) < 128 and ord(d[0]) < 128 and not (parts[-1][-1].isdigit() and d[0].isdigit()):
                         parts.append(" ")
                     parts.append(d)
                 txt = "".join(parts).strip()

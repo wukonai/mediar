@@ -40,14 +40,17 @@ _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
 def probe_size(path: Path) -> Optional[Tuple[int, int]]:
-    """源片的像素宽高；读不出来返回 ``None``。"""
+    """源片显示出来的像素宽高（带旋转标记的按转正以后算，和 ffmpeg 解出来的一致）；读不出来返回 ``None``。"""
     try:
         res = ffmpeg_compat.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", str(path)],
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", str(path)],
             capture_output=True, text=True, check=True,
         )
         st = (json.loads(res.stdout or "{}").get("streams") or [{}])[0]
         w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        from .media_profile import _rotation
+        if _rotation(st) in (90, 270):
+            w, h = h, w
         return (w, h) if w > 0 and h > 0 else None
     except Exception:
         return None

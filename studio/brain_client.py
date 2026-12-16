@@ -339,15 +339,24 @@ def plan_video(
 def normalize_spec(spec: Dict[str, Any], assigned_scenes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     payload = {"mode": "create", "spec": spec, "assigned_scenes": assigned_scenes}
     if is_remote_mode():
-        return _remote_call("POST", "/v1/brain/normalize", body=payload)
+        return _remote_normalize(payload)
     return _local_brain().normalize(payload)
 
 
 def normalize_rerender_scene(manifest: Dict[str, Any], scene_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
     payload = {"mode": "rerender", "manifest": manifest, "scene_id": scene_id, "updates": updates}
     if is_remote_mode():
-        return _remote_call("POST", "/v1/brain/normalize", body=payload)
+        return _remote_normalize(payload)
     return _local_brain().normalize(payload)
+
+
+def _remote_normalize(payload: Dict[str, Any]) -> Dict[str, Any]:
+    # 规格里的本机路径换成只带文件名的句柄再发，回来换回本机路径（和规划时一样，目录结构不出本机）
+    from studio import media_profile
+
+    body, handles = media_profile.paths_to_handles(payload)
+    doc = _remote_call("POST", "/v1/brain/normalize", body=body)
+    return media_profile.restore_handles(doc, handles)
 
 
 def dissect_to_blueprint(forensics_or_path: Union[Dict[str, Any], str, Path], *, topic: Optional[str] = None) -> Dict[str, Any]:
