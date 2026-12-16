@@ -419,7 +419,7 @@ def _assemble_and_master(
         audio_info = mix_studio_audio(
             audio_wav,
             total_dur,
-            voice_path=Path(manifest["voiceover"]) if manifest.get("voiceover") else None,
+            voice_path=_manifest_voice(manifest),
             bgm_path=Path(manifest["bgm"]) if manifest.get("bgm") else None,
             bgm_mood=str(manifest.get("bgm_mood") or style.get("bgm_mood") or "apple_clean"),
             bgm_rel_db=default_bgm_rel,
@@ -562,34 +562,58 @@ _HYPIT_FE_IDS = frozenset({
 })
 
 
+def _unoverlap_captions(caps: Any) -> None:
+    """字幕一次只亮一行：各行按自己的字重排以后，前一行的尾巴（最短停留）会伸进后一行，收到后一行出来为止。"""
+    if not isinstance(caps, list):
+        return
+    rows = [c for c in caps if isinstance(c, dict) and isinstance(c.get("t0"), (int, float)) and isinstance(c.get("t1"), (int, float))]
+    rows.sort(key=lambda c: float(c["t0"]))
+    for a, b in zip(rows, rows[1:]):
+        if float(a["t1"]) > float(b["t0"]) and float(b["t0"]) > float(a["t0"]):
+            a["t1"] = round(float(b["t0"]), 3)
+
+
+def _manifest_voice(manifest: Dict[str, Any]) -> Optional[Path]:
+    """工程记的人声文件；记了但文件不在了就报错（悄悄当成没有人声，出来的是一条没声音的片子）。"""
+    if not manifest.get("voiceover"):
+        return None
+    vp = Path(str(manifest["voiceover"]))
+    if not vp.is_file():
+        raise FileNotFoundError(f"找不到这条片子的人声文件：{vp}（被删了或挪走了）。把人声文件放回原处，或者整条重新出片")
+    return vp
+
+
 def _rescale_hypit_scene_timings(scene: Dict[str, Any], old_dur: float, new_dur: float) -> None:
     """Proportionally rescale time-anchored FE_12..FE_21 props/captions/sfx when TTS changes scene duration."""
     if old_dur <= 0.1 or new_dur <= 0.1 or abs(new_dur - old_dur) < 0.08:
         return
     ratio_s = new_dur / old_dur
 
-    def _scale_items(items: Any) -> None:
-        if not isinstance(items, list):
+    def _walk(node: Any) -> None:
+        # 规格里带时间的结构各原语不一样（events、shots、shot_plan、boards[].lines、cutaways…），
+        # 一个个点名总会漏：凡是叫 t0 / t1 / at_s 的数、名字以 _times_s 结尾的数列都跟着拉；锚点（念到哪个字）不动
+        if isinstance(node, list):
+            for it in node:
+                _walk(it)
             return
-        for it in items:
-            if not isinstance(it, dict):
+        if not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            if k == "anchor":
                 continue
-            for k in ("t0", "t1", "at_s"):
-                if it.get(k) is not None:
-                    it[k] = round(float(it[k]) * ratio_s, 3)
-            for sub_k in ("cards", "items", "cells", "tips"):
-                _scale_items(it.get(sub_k))
-            if isinstance(it.get("right"), dict) and it["right"].get("t0") is not None:
-                it["right"]["t0"] = round(float(it["right"]["t0"]) * ratio_s, 3)
+            if k in _RESCALE_TIME_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+                node[k] = round(float(v) * ratio_s, 3)
+            elif k.endswith("_times_s") and isinstance(v, list):
+                node[k] = [round(float(x) * ratio_s, 3) if isinstance(x, (int, float)) and not isinstance(x, bool) else x for x in v]
+            elif isinstance(v, (dict, list)):
+                _walk(v)
 
-    props = scene.get("props")
-    if isinstance(props, dict):
-        for list_k in ("events", "chapters", "boards", "outline", "zoom_events", "workout_steps", "mode_segments"):
-            _scale_items(props.get(list_k))
-        if isinstance(props.get("cut_times_s"), list):
-            props["cut_times_s"] = [round(float(x) * ratio_s, 3) for x in props["cut_times_s"]]
-    _scale_items(scene.get("sfx_events"))
-    _scale_items(scene.get("captions"))
+    _walk(scene.get("props"))
+    _walk(scene.get("sfx_events"))
+    _walk(scene.get("captions"))
+
+
+_RESCALE_TIME_KEYS = frozenset({"t0", "t1", "at_s"})
 
 
 def _retime_scene_to_words(scene: Dict[str, Any], words: List[Dict[str, Any]], *, offset_s: float, duration_s: float) -> Optional[Dict[str, Any]]:
@@ -620,6 +644,7 @@ def _retime_scene_to_words(scene: Dict[str, Any], words: List[Dict[str, Any]], *
     changed = anchors.resolve_anchors(scene, table["times"], duration_s=duration_s)
     if not changed:
         return None
+    _unoverlap_captions(scene.get("captions"))
     return {"fields": changed, "coverage": table.get("coverage"), "speech_end_s": table.get("speech_end_s")}
 
 
@@ -892,6 +917,22 @@ def create_video(
     if not isinstance(raw_scenes, list) or not raw_scenes:
         raise ValueError("spec.scenes 必须是非空数组（至少 1 个场景）")
 
+    # 给了现成的配音（spec.voiceover）而且有逐词时间（spec.voiceover_words 或旁边的 .words.json）：
+    # 和出片时配音一样，画面、字幕按「念到那个字」重排、场景时长跟着声音走（不然估的时间和真声音对不上，长出来的话被截掉）
+    if spec.get("voiceover") and not isinstance(spec.get("tts"), dict) and not spec.get("silent"):
+        vo_words = spec.get("voiceover_words")
+        if not vo_words:
+            side = Path(str(spec["voiceover"]) + ".words.json")
+            vo_words = str(side) if side.is_file() else None
+        if vo_words:
+            from studio import anchors as _anchors
+
+            if any(_anchors.has_anchors(rs) for rs in raw_scenes if isinstance(rs, dict)):
+                pt = {"provider": "passthrough", "audio_path": str(spec["voiceover"])}
+                pt["words" if isinstance(vo_words, list) else "words_json_path"] = vo_words
+                spec = {k: v for k, v in spec.items() if k not in ("voiceover", "voiceover_words")}
+                spec["tts"] = pt
+
     # 口播视频自带人声（规划时没另给配音）：取出来当成片的人声
     voice_meta: Optional[Dict[str, Any]] = None
     if spec.get("voice_from_media") and not spec.get("voiceover") and not spec.get("silent") and not isinstance(spec.get("tts"), dict):
@@ -944,23 +985,29 @@ def create_video(
                 next_start = {a["id"]: float(b.get("start") or 0.0) for a, b in zip(seg_order, seg_order[1:])}
                 ratio_hint = str(spec.get("ratio") or "9x16")
                 updated_scenes: List[Dict[str, Any]] = []
+                # 画面走到哪了（这一幕在成片里的起点）。每一幕都收在下一段声音开头：前一幕因为最短时长被垫长了，
+                # 垫出来的从这一幕扣掉，不往后传（不然后面每一幕都比声音晚同样多）
+                pic_cursor = 0.0
                 for i, rs in enumerate(raw_scenes):
                     rs_copy = dict(rs)
                     sid = str(rs_copy.get("id") or f"s{i + 1:02d}")
                     seg_info = seg_map.get(sid)
+                    if not seg_info:
+                        pic_cursor += max(0.0, float(rs_copy.get("duration_s") or 0.0) - trans_pad)
                     if seg_info:
                         seg_start = float(seg_info.get("start") or 0.0)
                         seg_dur = float(seg_info["duration_s"])
-                        first = bool(seg_order) and seg_order[0]["id"] == sid
-                        span = (next_start[sid] - (0.0 if first else seg_start)) if sid in next_start else (seg_dur + 0.25)
+                        scene_end = next_start[sid] if sid in next_start else (seg_start + seg_dur + 0.25)
                         old_dur = float(rs_copy.get("duration_s") or 0.0)
-                        new_dur = round(max(1.8, span + trans_pad), 2)
+                        new_dur = round(max(1.8, scene_end - pic_cursor + trans_pad), 2)
+                        scene_start = pic_cursor
+                        pic_cursor += new_dur - trans_pad
                         rs_copy["duration_s"] = new_dur
                         if rs_copy.get("template_id") in _HYPIT_FE_IDS:
                             # 规格带逐词锚点：画面和字幕跟「念到那个字」走；没有锚点或对不上稿子才按比例拉伸
                             retimed = _retime_scene_to_words(
                                 rs_copy, words_by_scene.get(sid) or [],
-                                offset_s=(0.0 if first else seg_start), duration_s=new_dur,
+                                offset_s=scene_start, duration_s=new_dur,
                             )
                             if retimed is not None:
                                 tts_meta.setdefault("retimed", {})[sid] = retimed
@@ -1026,8 +1073,8 @@ def create_video(
                                             t0_c = cues[-1]["t1"] if cues else 0.05
                                             t1_c = min(seg_dur, t0_c + max(0.35, seg_dur * share))
                                         else:
-                                            t0_c = max(0.04, float(chunk[0]["start"]) - seg_start)
-                                            t1_c = max(t0_c + 0.18, float(chunk[-1]["end"]) - seg_start)
+                                            t0_c = max(0.04, float(chunk[0]["start"]) - scene_start)
+                                            t1_c = max(t0_c + 0.18, float(chunk[-1]["end"]) - scene_start)
                                         cue_obj: Dict[str, Any] = {"t0": round(t0_c, 3), "t1": round(t1_c, 3), "text": c_txt}
                                         hl = _pick_caption_highlight(c_txt, explicit_hl)
                                         if hl:
@@ -1039,6 +1086,20 @@ def create_video(
                                         rs_copy["captions"] = cues
                     updated_scenes.append(rs_copy)
                 raw_scenes = updated_scenes
+
+    # 出片时才生成的人声（口播视频里取出来的、配音服务配的）在 _studio_cache 里：拷进 project_media，
+    # 删了缓存以后局部重渲（rerender_scene）重混还找得到人声
+    if spec.get("voiceover"):
+        vo_p = Path(str(spec["voiceover"]))
+        try:
+            in_cache = vo_p.resolve().is_relative_to(work_dir.resolve())
+        except (OSError, ValueError):
+            in_cache = False
+        if in_cache and vo_p.is_file():
+            proj_media_dir.mkdir(parents=True, exist_ok=True)
+            kept = proj_media_dir / ("voice_source" + (vo_p.suffix or ".wav"))
+            shutil.copy2(vo_p, kept)
+            spec = dict(spec, voiceover=str(kept))
 
     norm_bundle = brain_client.normalize_spec(spec, assigned_scenes=raw_scenes)
     style = norm_bundle["style"]

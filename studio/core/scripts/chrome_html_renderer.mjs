@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 
 
@@ -92,6 +93,102 @@ function shotLooksValid(buf, width, height, fmt) {
     i += 2 + buf.readUInt16BE(i + 2);
   }
   return false;
+}
+
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = -1;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "latin1");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
+  return Buffer.concat([head, data, crc]);
+}
+
+/**
+ * 透明通道一路的截图一律交 RGBA 的 PNG。
+ * 页面整幅不透明时 Chrome 交的是不带透明通道的 RGB PNG；同一条 image2pipe 里格式一变，
+ * ffmpeg 重建滤镜图，叠到底片上时会丢一帧、后面补一帧（画面和帧号错开一格）。
+ * 只认 8 位、不隔行的 RGB（Chrome 交的就是这种）；别的原样返回。
+ */
+function pngToRgba(buf) {
+  if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) return buf;
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const depth = buf[24];
+  const colorType = buf[25];
+  const interlace = buf[28];
+  if (colorType !== 2 || depth !== 8 || interlace !== 0) return buf;
+  const idat = [];
+  let off = 8;
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString("latin1", off + 4, off + 8);
+    if (type === "IDAT") idat.push(buf.subarray(off + 8, off + 8 + len));
+    off += 12 + len;
+    if (type === "IEND") break;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * 3;
+  if (raw.length < (stride + 1) * height) return buf;
+  const out = Buffer.alloc((width * 4 + 1) * height);
+  let prev = Buffer.alloc(stride);
+  const cur = Buffer.alloc(stride);
+  for (let y = 0; y < height; y++) {
+    const base = y * (stride + 1);
+    const filter = raw[base];
+    for (let i = 0; i < stride; i++) {
+      const x = raw[base + 1 + i];
+      const a = i >= 3 ? cur[i - 3] : 0;
+      const b = prev[i];
+      const c = i >= 3 ? prev[i - 3] : 0;
+      let v;
+      if (filter === 0) v = x;
+      else if (filter === 1) v = x + a;
+      else if (filter === 2) v = x + b;
+      else if (filter === 3) v = x + ((a + b) >> 1);
+      else {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      }
+      cur[i] = v & 0xff;
+    }
+    const ob = y * (width * 4 + 1);
+    out[ob] = 0;
+    for (let px = 0; px < width; px++) {
+      out[ob + 1 + px * 4] = cur[px * 3];
+      out[ob + 2 + px * 4] = cur[px * 3 + 1];
+      out[ob + 3 + px * 4] = cur[px * 3 + 2];
+      out[ob + 4 + px * 4] = 255;
+    }
+    prev = Buffer.from(cur);
+  }
+  const ihdr = Buffer.from(buf.subarray(16, 29));
+  ihdr[9] = 6;
+  return Buffer.concat([
+    buf.subarray(0, 8),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(out, { level: 1 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 async function findPlaywrightHeadlessShell() {
@@ -607,14 +704,21 @@ class WarmStageSession {
     ];
 
     const ff = spawn(FFMPEG_BIN, fixH264(ffArgs), { stdio: ["pipe", "inherit", "inherit"] });
+    let ffClosed = false;
     const ffDone = new Promise((res, rej) =>
-      ff.on("close", (code) => (code === 0 ? res() : rej(new Error(`ffmpeg exited ${code}`))))
+      ff.on("close", (code) => {
+        ffClosed = true;
+        code === 0 ? res() : rej(new Error(`ffmpeg exited ${code}`));
+      })
     );
+    ffDone.catch(() => {}); // 出错时下面自己收尾，不等它
+    ff.stdin.on("error", () => {}); // 收尾时杀掉 ffmpeg 以后再写会 EPIPE
 
     const qaFrame = Math.min(totalFrames - 1, Math.round(totalFrames * 0.72));
     const qaEvery = job.qaEvery ? Math.max(1, Number(job.qaEvery)) : 0;
     const qaHits = [];
     const captureRetries = [];
+    try {
     for (let f = startFrame; f < endFrame; f++) {
       const tSec = f / fps;
       const frameRes = await this.cdp.send(
@@ -685,12 +789,24 @@ class WarmStageSession {
         captureRetries.push({ frame: f, why: "mismatch", bytes: [buf.length, again.length] });
         buf = again;
       }
+      if (shotOpt.format === "png" && transparent) buf = pngToRgba(buf);
       if (!ff.stdin.write(buf)) {
         await new Promise((r) => ff.stdin.once("drain", r));
       }
     }
     ff.stdin.end();
     await ffDone;
+    } catch (err) {
+      // 这一次没出完（截图卡住、模板报错）：把这次的 ffmpeg 杀掉、删掉写了一半的文件再往外抛。
+      // 不杀的话它一直开着，等重试出好了，它在渲染器退出时收尾，把半截文件写回同一个位置
+      if (!ffClosed) {
+        ff.kill("SIGKILL");
+        await new Promise((r) => (ffClosed ? r() : ff.once("close", r)));
+      }
+      await fs.rm(outVideo, { force: true }).catch(() => {});
+      if (outOverlayMov) await fs.rm(outOverlayMov, { force: true }).catch(() => {});
+      throw err;
+    }
     if (captureRetries.length) {
       await fs.writeFile(`${outVideo}.capture_retries.json`, JSON.stringify(captureRetries), "utf-8");
     }
@@ -708,6 +824,10 @@ class WarmStageSession {
       this.targetId = null;
       this.sessionId = null;
       this.loadedShellPath = null;
+      // 视口和透明底是跟着页面的：新开的页面要重新设，不然重试的那一页底是白的、尺寸是默认的
+      this.curW = 0;
+      this.curH = 0;
+      this.curOmit = null;
     }
   }
 }
@@ -989,6 +1109,7 @@ async function main() {
             break;
           } catch (err) {
             lastErr = err;
+            process.stderr.write(`[chrome_html_renderer] 任务 ${job.id || myIdx} 第 ${attempt + 1} 次失败：${err && err.message}\n`);
             await warm.close().catch(() => {});
           }
         }

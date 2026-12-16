@@ -221,7 +221,19 @@ def _extract_audio_from_json_payload(doc: Dict[str, Any], raw_out: Path, headers
     raise RuntimeError(f"TTS 响应中未找到音频字段（期望 audio_base64 / audio_url / data.audio），收到 keys={sorted(doc.keys())}")
 
 
-def _synth_single_text(
+def _synth_single_text(text: str, out_wav: Path, cfg: Dict[str, Any], **kw: Any) -> Tuple[float, List[Dict[str, Any]], str]:
+    """调一次配音；这一次失败了就不记这次的调用和字数（服务报错一般不收钱），已经成功的几次照记。"""
+    meter = kw.get("meter")
+    before = {k: meter[k] for k in ("calls", "chars", "all_chars")} if meter is not None else None
+    try:
+        return _synth_single_text_raw(text, out_wav, cfg, **kw)
+    except Exception:
+        if meter is not None and before is not None:
+            meter.update(before)
+        raise
+
+
+def _synth_single_text_raw(
     text: str,
     out_wav: Path,
     cfg: Dict[str, Any],
@@ -440,6 +452,9 @@ def _fit_speed_for_target(
     extra_gap_s: float = 0.0,
 ) -> Tuple[float, Optional[Dict[str, Any]]]:
     base_spd = float(req_speed if req_speed is not None else 1.0)
+    if (provider or "").lower() == "elevenlabs":
+        # 服务只收 0.70–1.20：超出的发出去也是被压回这个范围，报的语速要和实际发出去的一样
+        base_spd = max(0.70, min(1.20, base_spd))
     if not target_s or float(target_s) <= 0:
         return base_spd, None
     tgt = float(target_s)
@@ -470,8 +485,47 @@ def _fit_speed_for_target(
     }
 
 
-def synthesize_voice(
+_SPOKEN_CHAR_RE = re.compile(r"[0-9A-Za-z\u3400-\u9fff]")
+
+
+def _split_words_to_segments(words: List[Dict[str, Any]], seg_list: List[Dict[str, Any]], dur: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """一条录音的逐词时间按各段稿子的字数分给各段（数字、汉字、字母算字，标点不算）。"""
+    bounds: List[int] = []
+    acc = 0
+    for sg in seg_list:
+        acc += len(_SPOKEN_CHAR_RE.findall(str(sg.get("text") or "")))
+        bounds.append(acc)
+    total = max(1, acc)
+    spoken = sum(len(_SPOKEN_CHAR_RE.findall(str(w.get("text", w.get("word")) or ""))) for w in words) or 1
+    ids = [str(sg.get("id") or f"s{k + 1:02d}") for k, sg in enumerate(seg_list)]
+    out: List[Dict[str, Any]] = []
+    pos = 0
+    for w in words:
+        n = len(_SPOKEN_CHAR_RE.findall(str(w.get("text", w.get("word")) or "")))
+        # 录音转写的字数和稿子不完全一样时按比例换算
+        at = pos * total / spoken
+        k = next((i for i, b in enumerate(bounds) if at < b), len(bounds) - 1)
+        out.append({
+            "text": w.get("text", w.get("word")),
+            "start": round(float(w.get("start", 0.0)), 3),
+            "end": round(float(w.get("end", w.get("start", 0.0))), 3),
+            "scene_id": ids[k],
+        })
+        pos += n
+    seg_meta: List[Dict[str, Any]] = []
+    for k, sid in enumerate(ids):
+        mine = [w for w in out if w["scene_id"] == sid]
+        start = 0.0 if k == 0 else (mine[0]["start"] if mine else (seg_meta[-1]["end"] if seg_meta else 0.0))
+        end = mine[-1]["end"] if mine else start
+        if k == len(ids) - 1:
+            end = max(end, float(dur))
+        seg_meta.append({"id": sid, "text": str(seg_list[k].get("text") or ""), "start": round(start, 3), "end": round(end, 3), "duration_s": round(end - start, 3)})
+    return out, seg_meta
+
+
+def _synthesize_voice(
     *,
+    _meter: Dict[str, Any],
     out_path: Path,
     text: str = "",
     segments: Optional[Sequence[Dict[str, Any]]] = None,
@@ -500,7 +554,8 @@ def synthesize_voice(
     extra_gaps = max(0, len(seg_list) - 1) * float(gap_s) if seg_list else 0.0
     eff_speed, fit_meta = _fit_speed_for_target(joined_txt, target_duration_s, speed, str(cfg.get("provider") or ""), extra_gaps)
 
-    meter = _new_meter()
+    meter = _meter
+    meter["cfg"] = cfg
     if not seg_list:
         if not str(text or "").strip() and cfg.get("provider") != "passthrough":
             raise ValueError("必须提供 text 或 segments 才能合成配音")
@@ -534,6 +589,26 @@ def synthesize_voice(
             "sample_rate": sample_rate,
             "timing_source": tsrc,
             "words": words,
+            "segments": seg_meta,
+            "cost": _record_cost(cfg, meter),
+        }
+
+    if str(cfg.get("provider") or "").lower() == "passthrough" and not any(sg.get("audio_path") for sg in seg_list):
+        # 一整条现成的录音配好几幕：只读一遍，按字数把每个词分给各幕（逐幕再读一遍会把整条录音重复 N 次）
+        dur, words, tsrc = _synth_single_text(joined_txt, out_wav, cfg, speed=eff_speed, language=language, sample_rate=sample_rate, meter=meter)
+        all_words, seg_meta = _split_words_to_segments(words, seg_list, dur)
+        words_path.write_text(json.dumps({"words": all_words, "segments": seg_meta, "timing_source": tsrc}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {
+            "ok": True,
+            "provider": cfg["provider"],
+            "config_source": cfg["config_source"],
+            "audio_path": str(out_wav),
+            "words_path": str(words_path),
+            "duration_s": dur,
+            "applied_speed": eff_speed,
+            "sample_rate": sample_rate,
+            "timing_source": tsrc,
+            "words": all_words,
             "segments": seg_meta,
             "cost": _record_cost(cfg, meter),
         }
@@ -632,3 +707,18 @@ def synthesize_voice(
         "segments": seg_meta,
         "cost": _record_cost(cfg, meter),
     }
+
+
+def synthesize_voice(**kwargs: Any) -> Dict[str, Any]:
+    """Synthesize full or scene-segmented voiceover via resolved BYOK / Jarvis / local TTS provider.
+
+    参数同 ``_synthesize_voice``。多段配音中途有一段失败时，前面已经成功的付费调用照样记一笔花费再把错误往外抛，
+    这样报错里能告诉创作者已经花了多少。
+    """
+    meter = _new_meter()
+    try:
+        return _synthesize_voice(_meter=meter, **kwargs)
+    except Exception:
+        if meter["calls"] > 0 and isinstance(meter.get("cfg"), dict):
+            _record_cost(meter["cfg"], meter)
+        raise

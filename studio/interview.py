@@ -5,7 +5,7 @@
   agent 看创作者的话、稿子、素材和规划结果，随时可以用 `ask` 自己出题，同样是三个选项 + 自己说。
 - 分阶段：开工前（brief）、稿子（script）、规划后（plan）、出片后（review）、发布（publish）；
   每个阶段最后有一道确认题，选「就这样」这个阶段才算定下来。
-- 把关（MCP 服务调 `gate_ok`）：开工前没确认不能规划（plan_video），规划后没确认不能出片（render_engine_a / render_engine_s）。
+- 把关（MCP 服务调 `gate_ok`）：开工前没确认不能规划（plan_video），规划后没确认不能出片（create_video / render_engine_a / render_engine_s）。
 - 记性：每次访谈存在 `MEDIAR_HOME/interviews/<编号>.json`（宿主重启也接得上）；创作者选过的偏好和说过的原话
   存在 `MEDIAR_HOME/preferences.json`，下次沿用、只在确认题里列出来，问得越来越少。
 - 全在本机，不联网、不调云端。开发时 `MEDIAR_INTERVIEW=off` 关掉把关（发行版不认）。
@@ -145,11 +145,19 @@ def _num(tok: str) -> Optional[float]:
         pass
     if tok in _CN_NUM:
         return float(_CN_NUM[tok])
-    if len(tok) == 2 and tok[0] == "十" and tok[1] in _CN_NUM:
-        return 10 + _CN_NUM[tok[1]]
-    if len(tok) == 2 and tok[1] == "十" and tok[0] in _CN_NUM:
-        return _CN_NUM[tok[0]] * 10
-    return None
+    # 一百二十、四十五、两百、十五：百、十前面的数乘上去，剩下的个位加上
+    m = re.fullmatch(r"(?:([一二两三四五六七八九])百)?(?:([一二两三四五六七八九])?十)?([一二两三四五六七八九])?", tok.replace("零", ""))
+    if not m or not tok:
+        return None
+    hundreds, tens, ones = m.groups()
+    total = 0
+    if hundreds:
+        total += _CN_NUM[hundreds] * 100
+    if "十" in tok:
+        total += (_CN_NUM[tens] if tens else 1) * 10
+    if ones:
+        total += _CN_NUM[ones]
+    return float(total) if total else None
 
 
 _KW = {
@@ -174,7 +182,9 @@ _KW = {
     ],
     "visual": [
         ("presenter", r"出镜|露脸|我拍的口播|口播视频"),
-        ("stage", r"黑底(?!大字)|舞台|卡片风|极简|干净"),  # 「黑底大字」是配音锐评那一种片子自己的名字，不是「黑底舞台卡片」
+        # 只认点名画面风格的说法：「世界舞台」「极简主义」「画面干净一点」这类题目里的词、泛泛的要求不算，
+        # 不然默认的十种片子会被带到黑底舞台卡片那条通道，还记成偏好。「黑底大字」是配音锐评那一种片子自己的名字
+        ("stage", r"黑底(?!大字)|舞台卡片|卡片风|舞台风"),
         ("evidence", r"截图|数据图|图表|证据|实拍"),
     ],
     "source": [
@@ -183,26 +193,40 @@ _KW = {
 }
 
 
+_NEGATION_RE = re.compile(r"(?:不要|不想|不用|不需要|不必|不能|别|不)\s*(?:再|太|搞|做|用|弄|成)?\s*$")
+
+
+def _said(pat: str, t: str) -> bool:
+    """这句话里正面说了 pat（「不要出镜」「别太犀利」这种前面带否定的不算）。"""
+    for m in re.finditer(pat, t):
+        if not _NEGATION_RE.search(t[max(0, m.start() - 4):m.start()]):
+            return True
+    return False
+
+
 def detect(text: str) -> Dict[str, Any]:
     """从一句话里看出已经说清的项：{项: 值}，时长另给 duration_s（秒）。只认明确的说法，拿不准的不填。"""
     t = str(text or "")
     out: Dict[str, Any] = {}
     for slot, rules in _KW.items():
         for value, pat in rules:
-            if re.search(pat, t):
+            if _said(pat, t):
                 out[slot] = value
                 break
     if out.get("platform") != "both":
-        has_v = re.search(_KW["platform"][1][1], t)
-        has_h = re.search(_KW["platform"][2][1], t)
+        has_v = _said(_KW["platform"][1][1], t)
+        has_h = _said(_KW["platform"][2][1], t)
         if has_v and has_h:
             out["platform"] = "both"
-    m = re.search(r"([0-9]+(?:\.[0-9]+)?|半|[一二两三四五六七八九十]{1,2})\s*(?:个)?\s*(分钟|min|分(?=[0-9一二两三四五六七八九十半]))", t)
-    s = re.search(r"([0-9]+|[一二两三四五六七八九十]{1,2})\s*秒", t)
+    cn = "[零一二两三四五六七八九十百]{1,5}"
+    m = re.search(rf"([0-9]+(?:\.[0-9]+)?|半|{cn})\s*(?:个)?\s*(分钟|min|分(?=[0-9一二两三四五六七八九十半]))", t)
+    s = re.search(rf"([0-9]+|{cn})\s*秒", t)
     secs = None
     if m and _num(m.group(1)) is not None:
         secs = _num(m.group(1)) * 60
-        if s and _num(s.group(1)) is not None and s.start() > m.start():
+        if re.match(r"\s*半", t[m.end():]):
+            secs += 30
+        elif s and _num(s.group(1)) is not None and s.start() > m.start():
             secs += _num(s.group(1))
     elif s and _num(s.group(1)) is not None:
         secs = _num(s.group(1))
@@ -483,7 +507,7 @@ AFTER_CONFIRM = {
     ("brief", "go"): "开工前定了：调 plan_video（带上 interview_id），访谈里定的平台、画面、调性会自动带进去。",
     ("script", "go"): "稿子定了：接着调 plan_video 规划（或者先 check_script 体检）。",
     ("script", "rewrite"): "创作者要整体换个讲法：先问清想怎么讲（可以用 ask 出三种讲法），改完稿子再调 interview(action=\"stage\", stage=\"script\") 确认。",
-    ("plan", "go"): "规划定了：可以出片了（render_engine_a / render_engine_s，带上 interview_id）。",
+    ("plan", "go"): "规划定了：可以出片了（带上 interview_id）：规划结果的 engine 是 footage_edit 就调 create_video，engine_a / engine_s 调 render_engine_a / render_engine_s。",
     ("plan", "tweak"): "创作者要改几处：照他说的改 cues 或素材，再调一次 plan_video；新的规划会再问一次确认。",
     ("plan", "restyle"): "创作者要换画面风格：问清要哪种（可以用 ask 出三种），换 engine 或风格后再调 plan_video。",
     ("review", "go"): "这一版定了：接着做封面（create_cover）和发布包（create_publish_pack）。",
@@ -544,7 +568,9 @@ def start(request: str = "", *, script: Optional[str] = None, media_inputs: Any 
         found["duration_s"] = float(duration_s)
         found.setdefault("duration", _duration_bucket(duration_s))
     recorded = any(k in kinds for k in RECORDING_KINDS)
-    if sc and not recorded:
+    if recorded:
+        found.pop("source", None)   # 口播已经录好了：「没有稿」「帮我写」说的是文字稿，声音和长度还是按录音
+    elif sc:
         found["source"] = "script"
     for slot, value in found.items():
         if slot == "duration_s":
@@ -695,7 +721,8 @@ def next_question(iv: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 # ------------------------------------------------------------------ 回答
 
-_LEAD_RE = re.compile(r"^\s*(?:选\s*)?([ABCDabcd])(?:[\.\s、．:：)）]|$)")
+# 「A」「选b」「C：再短点」「D. 我自己说」算选了；「A 股」「a lot」这种是话里的字母，不算
+_LEAD_RE = re.compile(r"^\s*(?:选\s*([ABCDabcd])(?![A-Za-z])|([ABCD])(?:\s*[\.、．:：)）,，]|\s*$)|([abcd])\s*$)")
 
 
 def _parse_choice(q: Dict[str, Any], choice: Any, text: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -705,7 +732,7 @@ def _parse_choice(q: Dict[str, Any], choice: Any, text: Optional[str]) -> Tuple[
     if not c and t:
         m = _LEAD_RE.match(t)
         if m:
-            c = m.group(1)
+            c = next(g for g in m.groups() if g)
             rest = t[m.end():].strip()
             t = rest or None
     if not c:
@@ -935,7 +962,7 @@ def ask(iv: Dict[str, Any], *, question: str, options: Any, recommended: Any = N
         if re.fullmatch(r"(其他|其它|自己说|都行|随便|你定|看情况)[:：]?.*", lab):
             raise InterviewError(f"选项「{lab}」不具体：三个选项都要是具体的做法，「自己说」mediar 会自动加在第四个")
         val = str(o.get("value") or "").strip() if isinstance(o, dict) else ""
-        opts.append((val or KEYS[i], lab))
+        opts.append((val or lab, lab))   # 没给 value 记选项原话，不记成字母（字母换一道题就不知道是什么了）
     if len({lab for _v, lab in opts}) != 3:
         raise InterviewError("三个选项不能重复")
     rec = None

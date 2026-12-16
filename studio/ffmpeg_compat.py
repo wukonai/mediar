@@ -72,6 +72,33 @@ def info(ffmpeg_bin: Optional[str] = None) -> Dict[str, Any]:
     return res
 
 
+def has_filter(name: str) -> bool:
+    """这个 ffmpeg 有没有某个滤镜（问不出列表时当作有，让 ffmpeg 自己报错）。"""
+    filters = info().get("filters") or set()
+    return (not filters) or (name in filters)
+
+
+def push_zoom_filter(*, width: int, height: int, fps: int, frames: int, start_zoom: str, end_zoom: str,
+                     fx: float = 0.5, fy: float = 0.5) -> str:
+    """推拉：每帧把一块随时间缩放的窗口拉满 ``width``×``height``（输入是放大好的整幅画面）。
+
+    ``start_zoom`` / ``end_zoom`` 是相对输入画面的倍数（≥1，可以是式子），第 0 帧到第 ``frames`` 帧之间匀速变。
+    有 perspective（GPL 版 ffmpeg）用它，亚像素插值；LGPL 版没有它，用 zoompan，先放大两倍再取窗口，减小取整造成的抖动。
+    """
+    if has_filter("perspective"):
+        z = f"({start_zoom}+(({end_zoom})-({start_zoom}))*min(1,in/{frames}))"
+        cx = f"max(W/(2*{z}),min(W-W/(2*{z}),W*{fx:.4f}))"
+        cy = f"max(H/(2*{z}),min(H-H/(2*{z}),H*{fy:.4f}))"
+        x0, x1 = f"{cx}-W/(2*{z})", f"{cx}+W/(2*{z})"
+        y0, y1 = f"{cy}-H/(2*{z})", f"{cy}+H/(2*{z})"
+        return (f"perspective=x0='{x0}':y0='{y0}':x1='{x1}':y1='{y0}':x2='{x0}':y2='{y1}':x3='{x1}':y3='{y1}'"
+                f":interpolation=linear:eval=frame,scale={width}:{height}:flags=lanczos")
+    z = f"({start_zoom}+(({end_zoom})-({start_zoom}))*min(1,on/{frames}))"
+    zx = f"max(0,min(iw-iw/zoom,iw*{fx:.4f}-iw/zoom/2))"
+    zy = f"max(0,min(ih-ih/zoom,ih*{fy:.4f}-ih/zoom/2))"
+    return f"scale=iw*2:ih*2,zoompan=z='{z}':x='{zx}':y='{zy}':d=1:s={width}x{height}:fps={fps}"
+
+
 class FfmpegCompatError(RuntimeError):
     """这个 ffmpeg 出不了 H.264（没有 libx264，也没有 VideoToolbox / Media Foundation / OpenH264；或不许用 libx264）。"""
 

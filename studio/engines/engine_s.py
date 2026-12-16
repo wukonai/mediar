@@ -359,11 +359,12 @@ class Narration:
             i = self.text.find(needle)
         if i < 0:
             # Fallback: punctuation-insensitive search
-            clean_n = "".join(ch for ch in needle if ch not in PUNCT)
+            # 标点和 % · $ ℃ 这类不念的符号都不算：只按念出来的字（汉字、字母、数字）找
+            clean_n = "".join(ch for ch in needle if ch not in PUNCT and ch.isalnum())
             if clean_n:
                 chars_clean, idx_map = [], []
                 for k, ch in enumerate(self.chars):
-                    if ch not in PUNCT:
+                    if ch not in PUNCT and ch.isalnum():
                         chars_clean.append(ch)
                         idx_map.append(k)
                 flat = "".join(chars_clean)
@@ -440,6 +441,7 @@ def compile_props(obj, nar: Narration, base_idx: int, t0: float, case: Path):
     if not isinstance(obj, dict):
         return obj
     out = {}
+    # 舞台比念到的词晚开场时（前一个舞台占着），舞台内时刻记 0：一开场就在，不记负数
     delay = float(obj.get("delay", 0) or 0)
     for k, v in obj.items():
         if k == "delay":
@@ -448,12 +450,12 @@ def compile_props(obj, nar: Narration, base_idx: int, t0: float, case: Path):
             if v is None:
                 out["at_s"] = None
             elif isinstance(v, str):
-                out["at_s"] = round(nar.t_at(nar.find(v, base_idx)) - t0 + delay, 3)
+                out["at_s"] = round(max(0.0, nar.t_at(nar.find(v, base_idx)) - t0 + delay), 3)
         elif k.endswith("_chars_cue") and isinstance(v, str):
             i = nar.find(v, base_idx)
-            out[k[: -len("_chars_cue")] + "_chars_at"] = [round(float(nar.st[min(len(nar.st) - 1, i + j)]) - t0, 3) for j in range(len(v))]
+            out[k[: -len("_chars_cue")] + "_chars_at"] = [round(max(0.0, float(nar.st[min(len(nar.st) - 1, i + j)]) - t0), 3) for j in range(len(v))]
         elif k.endswith("_cue") and isinstance(v, str):
-            out[k[:-4] + "_at_s"] = round(nar.t_at(nar.find(v, base_idx)) - t0, 3)
+            out[k[:-4] + "_at_s"] = round(max(0.0, nar.t_at(nar.find(v, base_idx)) - t0), 3)
         else:
             out[k] = compile_props(v, nar, base_idx, t0, case)
     return out
@@ -737,10 +739,16 @@ def assign_backdrops(plan: list[dict], clips: dict, clip_rec: dict, case: Path, 
     return {"pool": n_pool, "used_auto": n_pool - len(pool), "starved": starved, "gaps": gaps}
 
 
-def push_filter(push, L: float) -> str:
+def push_filter(push, L: float, out_wh: Optional[Tuple[int, int]] = None) -> str:
     r = float(push or 0) / 100.0
     if abs(r) < 1e-6:
         return ""
+    if out_wh is not None and not ffmpeg_compat.has_filter("perspective"):
+        # LGPL 版 ffmpeg 没有 perspective（GPL 滤镜）：换成 zoompan，不然有推拉的镜头直接出不来
+        w, h = out_wh
+        nf = max(1, int(round(L * FPS)))
+        a, b = ("1", f"{1 + abs(r) * L:.5f}") if r > 0 else (f"{1 + abs(r) * L:.5f}", "1")
+        return ffmpeg_compat.push_zoom_filter(width=w, height=h, fps=FPS, frames=nf, start_zoom=a, end_zoom=b) + ","
     sec = f"(in/{FPS})" if r > 0 else f"({L:.3f}-in/{FPS})"
     z = f"(1+{abs(r):.5f}*{sec})"
     x0, x1, y0, y1 = f"W/2-W/(2*{z})", f"W/2+W/(2*{z})", f"H/2-H/(2*{z})", f"H/2+H/(2*{z})"
@@ -785,7 +793,7 @@ def prep_bg(case: Path, clips_index: dict, st: dict, dur: float, ratio: str, out
         pre = "format=yuva420p," if fades else ""
         chains.append(
             f"[{n}:v]setpts={f:.4f}*(PTS-STARTPTS),fps={FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-            f"{look}{push_filter(push, L)}trim=duration={L:.3f},setpts=PTS-STARTPTS+{t0:.3f}/TB,{pre}{fades}"
+            f"{look}{push_filter(push, L, (W, H))}trim=duration={L:.3f},setpts=PTS-STARTPTS+{t0:.3f}/TB,{pre}{fades}"
             f"format={'yuva420p' if fades else 'yuv420p'}[c{n}]"
         )
         chains.append(f"[{last}][c{n}]overlay=enable='between(t,{t0:.3f},{t1 + 0.12:.3f})':eof_action=pass[o{n}]")

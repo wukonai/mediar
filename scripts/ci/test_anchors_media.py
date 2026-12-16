@@ -800,6 +800,132 @@ def test_vertical_shell_full_layout(tmp: Path):
           g_dock["layout"] == "dock" and g_dock["aroll_h"] == 710 and g_dock["band_top"] == 710 and lum_dock < 40, f"{g_dock} {lum_dock}")
 
 
+def test_audit_regressions(tmp: Path) -> None:
+    """12-16 核心逻辑审核修过的几处：每一处一条，防止改回去。"""
+    print("\n== 审核后的回归（本机这一半）==")
+    from studio import director as D
+    caps = [{"t0": 0.0, "t1": 2.4, "text": "一"}, {"t0": 2.0, "t1": 3.0, "text": "二"}, {"t0": 3.0, "t1": 4.0, "text": "三"}]
+    D._unoverlap_captions(caps)
+    check("字幕一次只亮一行：前一行的尾巴收到后一行出来为止", [c["t1"] for c in caps] == [2.0, 3.0, 4.0], str(caps))
+
+    sc = {"props": {"boards": [{"t0": 2.0, "t1": 4.0, "lines": [{"t0": 2.5, "anchor": {"c": 3, "t0": 9.0}}]}],
+                    "cutaways": [{"at_s": 1.0, "cut_times_s": [1.0, 2.0]}]},
+          "captions": [{"t0": 0.0, "t1": 1.0}], "sfx_events": [{"at_s": 2.0}]}
+    D._rescale_hypit_scene_timings(sc, 10.0, 20.0)
+    ln = sc["props"]["boards"][0]["lines"][0]
+    check("配音变长时按比例拉：嵌套的 t0 / t1 / at_s / *_times_s 都跟着拉，锚点不动",
+          sc["props"]["boards"][0]["t1"] == 8.0 and ln["t0"] == 5.0 and ln["anchor"]["t0"] == 9.0
+          and sc["props"]["cutaways"][0]["cut_times_s"] == [2.0, 4.0] and sc["captions"][0]["t1"] == 2.0 and sc["sfx_events"][0]["at_s"] == 4.0, str(sc))
+
+    from studio.providers import tts as TTS
+    words = [{"text": ch, "start": 0.2 * k, "end": 0.2 * k + 0.18} for k, ch in enumerate("第一段话第二段长一点的话")]
+    ws, segs = TTS._split_words_to_segments(words, [{"id": "a", "text": "第一段话。"}, {"id": "b", "text": "第二段长一点的话！"}], 3.0)
+    check("一条录音按各段稿子的字数分给各段（标点不算字）", [w["scene_id"] for w in ws] == ["a"] * 4 + ["b"] * 8
+          and [s["id"] for s in segs] == ["a", "b"], str([(w["text"], w["scene_id"]) for w in ws]))
+
+    f1 = tmp / "audit_handle.txt"
+    f1.write_text("x", encoding="utf-8")
+    conv, mp = media_profile.paths_to_handles({"a": str(f1), "b": [str(f1)], "c": "相对/路径.png", "d": "https://x.com/a.png"})
+    check("发给云端前，本机文件的绝对路径换成句柄（同一个文件同一个句柄），相对路径和网址不动",
+          str(f1) not in json.dumps(conv, ensure_ascii=False) and conv["a"] == conv["b"][0] and conv["c"] == "相对/路径.png"
+          and conv["d"] == "https://x.com/a.png" and mp.get(conv["a"]) == str(f1), str(conv))
+
+    from studio.engines import footage_edit as FE
+    s38 = float(FE._seek(38 / 30, 30))
+    check("入点 -ss 往前让四分之一帧（38/30 不能写成落在第 38 帧之后的 1.267）", 37.5 / 30 < s38 < 38 / 30, s38)
+    real_has = ffmpeg_compat.has_filter
+    try:
+        ffmpeg_compat.has_filter = lambda name: False
+        zp = ffmpeg_compat.push_zoom_filter(width=320, height=180, fps=30, frames=60, start_zoom="1.0", end_zoom="1.1")
+    finally:
+        ffmpeg_compat.has_filter = real_has
+    check("推拉：没有 perspective（LGPL 版 ffmpeg）时用 zoompan，不用 GPL 滤镜", "zoompan" in zp and "perspective" not in zp, zp)
+
+    from studio.research.rehook import offline_rehook_fallback
+    subs = [{"start_s": float(i * 5), "text": "平铺直叙的一句"} for i in range(40)]
+    rh = offline_rehook_fallback(subs, 200.0, start_s=100.0, end_s=130.0)
+    check("中段钩子（本机免费档）：只看一段时，跨过这段的长空档也报，建议点落在这段里", bool(rh) and all(100.0 <= x["at_s"] <= 130.0 for x in rh), str([x.get("at_s") for x in rh]))
+
+    from studio.engines.engine_a import _find_cue
+    txt = "今天聊聊财报。毛利率75%，创了历史新高。"
+    check("引擎 A：口播稿里带 % 的词，按念出来的字也找得到", _find_cue("今天聊聊财报毛利率75创了历史新高", "毛利率75%", 0) == 6
+          and _find_cue(txt, "毛利率75%", 0) == txt.index("毛利率"))
+
+    if not HAVE_FFMPEG:
+        skip("推拉 / 定住最后一帧 / 竖拍旋转 / 片尾定格 / 亮度跳变序号", "没有 ffmpeg")
+        return
+    clip = tmp / "audit_src.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)]), check=True)
+    src, st = FE._looped_source(clip, 0.0, 2.15, tmp, "audit_loop", 30)
+    check("素材只比要用的短几帧：不做首尾叠化加长版，原样用、由调用方定住最后一帧", src == clip and st == 0.0, str(src))
+
+    still = tmp / "audit_still.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x406080:size=320x180:rate=30:duration=2",
+                                         "-vf", "drawgrid=w=20:h=20:t=1:c=white", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(still)]), check=True)
+    zf = ffmpeg_compat.push_zoom_filter(width=320, height=180, fps=30, frames=60, start_zoom="1.0", end_zoom="1.15")
+    pushed = tmp / "audit_push.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-i", str(still), "-vf", zf, "-frames:v", "60",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(pushed)]), check=True)
+
+    def frame_bytes(path, t):
+        return ffmpeg_compat.run(["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(path), "-frames:v", "1", "-vf", "format=gray",
+                                  "-f", "rawvideo", "-"], capture_output=True).stdout
+    a0, a1 = frame_bytes(pushed, 0.0), frame_bytes(pushed, 1.8)
+    diff = sum(abs(x - y) for x, y in zip(a0, a1)) / max(1, len(a0))
+    check("推拉：静止的画面推出来以后首尾两帧不一样（真的在动）", len(a0) == 320 * 180 and diff > 2.0, f"{len(a0)} {diff:.2f}")
+
+    rot = tmp / "audit_rot.mp4"
+    flat = tmp / "audit_flat.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(flat)]), check=True)
+    ffmpeg_compat.run(["ffmpeg", "-v", "error", "-y", "-display_rotation", "-90", "-i", str(flat), "-c", "copy", str(rot)], check=True)
+    from studio import clip_focus
+    check("手机竖拍（存的是横的 + 旋转 90°）：量出来的宽高按竖的算", tuple(clip_focus.probe_size(rot) or ()) == (180, 320)
+          and tuple(clip_focus.probe_size(flat) or ()) == (320, 180), f"{clip_focus.probe_size(rot)} {clip_focus.probe_size(flat)}")
+
+    from studio.qa import aesthetic_review as AR
+    tail = tmp / "audit_tail.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
+                                         "-vf", "tpad=stop_mode=clone:stop_duration=3", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(tail)]), check=True)
+    sr = AR._measure_static_ratio(tail)
+    check("质检：一直定到片尾的那段定格也量进去（freezedetect 不报它的时长）", float(sr.get("max_freeze_s") or 0) >= 2.0, str(sr))
+
+    lum = tmp / "audit_luma.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:size=320x180:rate=30:duration=1",
+                                         "-f", "lavfi", "-i", "color=c=black:size=320x180:rate=30:duration=1",
+                                         "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(lum)]), check=True)
+    lm = AR._measure_scene_lumas(lum, [0.5, 30.0, 1.5])
+    check("质检：中间有个取样点取不到时，亮度跳变报的还是原来的场景序号（S1→S3）", lm.get("jump_pairs") and lm["jump_pairs"][0][:2] == [1, 3], str(lm))
+    renderer = REPO / "studio" / "core" / "scripts" / "chrome_html_renderer.mjs"
+    src_js = renderer.read_text(encoding="utf-8")
+    close_body = src_js[src_js.index("async close() {"):][:600]
+    check("渲染器：关掉重开页面时把记下的视口和透明底也清掉（重试的那一页要重新设，不然底是白的）",
+          all(k in close_body for k in ("this.curW = 0", "this.curH = 0", "this.curOmit = null")))
+    node = shutil.which("node")
+    if not node:
+        skip("渲染器：RGB 截图转成 RGBA", "没有 node")
+        return
+    rgb_png = tmp / "audit_rgb.png"
+    ffmpeg_compat.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x36", "-frames:v", "1", "-pix_fmt", "rgb24", str(rgb_png)], check=True)
+    a = src_js.index("const CRC_TABLE")
+    b = src_js.index("\n}\n", src_js.index("function pngToRgba(")) + 3
+    harness = tmp / "audit_png.mjs"
+    out_png = tmp / "audit_rgba.png"
+    harness.write_text('import zlib from "node:zlib";\nimport fs from "node:fs";\n' + src_js[a:b]
+                       + f'\nfs.writeFileSync({json.dumps(str(out_png))}, pngToRgba(fs.readFileSync({json.dumps(str(rgb_png))})));\n', encoding="utf-8")
+    r = subprocess.run([node, str(harness)], capture_output=True, text=True)
+    raw = out_png.read_bytes() if out_png.is_file() else b""
+
+    def pixels(path, fmt):
+        return ffmpeg_compat.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", fmt, "-"], capture_output=True).stdout
+    same = raw and pixels(out_png, "rgb24") == pixels(rgb_png, "rgb24")
+    alpha = pixels(out_png, "rgba")[3::4] if raw else b""
+    check("渲染器：Chrome 交的 RGB 截图转成 RGBA（颜色一样、全不透明），同一条管道里格式不变",
+          r.returncode == 0 and len(raw) > 33 and raw[25] == 6 and same and alpha and set(alpha) == {255}, r.stderr[-300:])
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="mediar_anchor_test_"))
     try:
@@ -818,6 +944,7 @@ def main() -> int:
         test_pip_head_framing(tmp)
         test_vertical_shell_full_layout(tmp)
         test_loop_crossfade(tmp)
+        test_audit_regressions(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(_HOME, ignore_errors=True)

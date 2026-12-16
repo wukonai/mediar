@@ -4509,7 +4509,7 @@ class Skills:
 
     def capture_web_evidence(self, url, out_path=None, selector=None, highlight_text=None, dismiss_popups=True,
                              return_image=True, ready_selector=None, timeout_ms=45000):
-        dest = Path(out_path) if out_path else (_default_out_dir("media", "web_evidence") / "web_evidence.png")
+        dest = self._out_file(out_path, "media", "web_evidence", ".png")
         res = studio_capture_web_evidence(
             url,
             dest,
@@ -4608,6 +4608,10 @@ class Skills:
     def _render_gate(self, case_dir, interview_id, tool, spec_file):
         """出片前：「规划后」这一段（素材、品牌、按不按这份规划出片）创作者确认过才出。返回 (拦下时的返回, 访谈)。"""
         iv = self._iv_for(interview_id, case_dir=case_dir)
+        if (iv is not None and not interview_id and case_dir and (iv.get("status") == "done" or iv.get("case_dirs"))
+                and not studio_interview.find_by_case_dir(case_dir)):
+            # 会话里上一次的访谈规划的是别的片子（记着别的目录，或者已经做完了）：不拿它放行这一条
+            iv = None
         if not studio_interview.gates_enabled():
             return None, iv
         if iv is None:
@@ -5213,7 +5217,7 @@ class Skills:
         interview_id=None,
     ):
         from studio.brand import BrandConfirmRequired
-        from studio.engines.engine_a import render_engine_a as run_engine_a
+        from studio.engines.engine_a import ClipsShort, render_engine_a as run_engine_a
 
         blocked, iv = self._render_gate(case_dir, interview_id, "render_engine_a", spec_file)
         if blocked:
@@ -5234,6 +5238,15 @@ class Skills:
             )
         except BrandConfirmRequired as exc:
             return {"ok": False, **exc.payload}
+        except ClipsShort as exc:
+            # 素材不够是创作者那边要补的东西，不当成 mediar 出错
+            return {
+                "ok": False, "code": "clips_short", "ratio": exc.ratio, "clips_used": exc.used, "clips_total": exc.total,
+                "need_clip_s": exc.need_s,
+                "error": (f"[clips_short] 实拍素材不够：引擎 A 每个实拍镜头要用一条没用过的素材，{exc.ratio} 这一版用到第 {exc.used + 1} 个镜头时，"
+                          f"clips.json 里的 {exc.total} 条都用过了或不够长。下一步：问创作者再给几条实拍（每条至少 {exc.need_s} 秒），"
+                          "加进 case_dir 的 clips.json 再出片；或者改用 plan_video 默认的逐词导演（素材少也能出）"),
+            }
         self._preview_in_editor(res, open_in_editor)
         self._after_render(res, iv, ratio_list)
         grids = res.get("review_grids") or {}

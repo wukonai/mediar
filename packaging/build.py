@@ -488,7 +488,7 @@ FFMPEG_NEED = {"encoders": ("prores_ks", "png", "aac", "pcm_s16le", "mjpeg"),
                            "atrim", "color", "colorbalance", "colorchannelmixer", "concat", "crop", "drawbox", "drawgrid", "ebur128",
                            "fade", "format", "fps", "freezedetect", "gblur", "geq", "gradients", "highpass", "hstack", "hue", "loop", "loudnorm",
                            "lut", "noise", "normalize", "null", "overlay", "pad", "reverse", "scale", "scdet", "setpts", "setsar", "settb",
-                           "sidechaincompress", "silencedetect", "split", "tblend", "testsrc2", "threshold", "trim", "vignette", "volume", "vstack", "xfade",
+                           "sidechaincompress", "silencedetect", "split", "tblend", "testsrc2", "threshold", "tpad", "trim", "vignette", "volume", "vstack", "xfade",
                            "xstack", "zoompan"),
                "muxers": ("mp4", "mov", "wav", "image2", "null"),
                # `-f lavfi`（testsrc2、color、anullsrc 当输入）在 FFmpeg 里算输入设备；configure 关掉设备时要单独开它

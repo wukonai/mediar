@@ -14,7 +14,7 @@
 
 ``c`` 是口播稿（场景的 ``narration``）里的字符下标，``edge`` 取 ``s``（这个字开始）
 或 ``e``（这个字结束）；不跟字走的写 ``{"scene": "start" | "end", "dt": …}``。
-``anchor`` 里除了 ``min_len`` / ``max_len`` 以外的键都是「要改写的时间字段名」。
+``anchor`` 里除了 ``min_len`` / ``max_len`` / ``yield``（收场让给下一张，不按最短停留拉长）以外的键都是「要改写的时间字段名」。
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ SENT_END_CHARS = "。！？!?；;\n"
 CLAUSE_END_CHARS = "，、：,:"
 _PUNCT_CHARS = SENT_END_CHARS + CLAUSE_END_CHARS + "“”‘’\"'（）()《》〈〉【】[]—–-…·~～"
 _LATIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'\-\.]*")
-_ANCHOR_META_KEYS = ("min_len", "max_len")
+_ANCHOR_META_KEYS = ("min_len", "max_len", "yield")
 
 
 def is_punct(ch: str) -> bool:
@@ -289,6 +289,8 @@ def resolve_anchors(node: Any, times: CharTimes, *, duration_s: float) -> int:
                 a0, a1 = float(node["t0"]), float(node["t1"])
                 lo = float(anc["min_len"]) if anc.get("min_len") is not None else None
                 hi = float(anc["max_len"]) if anc.get("max_len") is not None else None
+                if anc.get("yield"):
+                    lo = None    # 收场是让给下一张的那一刻：不按最短停留往后拉
                 if lo is not None and a1 - a0 < lo:
                     a1 = min(float(duration_s), a0 + lo)
                     a0 = max(0.0, min(a0, a1 - lo))

@@ -70,6 +70,13 @@ def _build_kept_speech_segments(
 
 
 LOOP_XFADE_S = 0.5  # 素材比要用的这段短、得从头再放时，接缝处叠化多久
+LOOP_HOLD_S = 0.25  # 素材只比要用的短这么多以内：定住最后一帧补齐，不从头再放（不然最后半秒叠化回开头）
+
+
+def _seek(t: float, fps: int) -> str:
+    """入点 ``-ss``：往前让四分之一帧。写成毫秒时 38/30 = 1.2666… 会写成 1.267，正好落在第 38 帧之后，
+    出来的第一帧成了第 39 帧（切点那一帧和前一段重复 / 口型晚一帧）。"""
+    return f"{max(0.0, float(t) - 0.25 / max(1, fps)):.6f}"
 
 
 def _looped_source(src: Path, start_s: float, need_s: float, work: Path, name: str, fps: int) -> Tuple[Path, float]:
@@ -82,7 +89,8 @@ def _looped_source(src: Path, start_s: float, need_s: float, work: Path, name: s
     if not total:
         return src, start_s
     avail = total - max(0.0, start_s)
-    if avail >= need_s + 0.05 or avail < 1.5:
+    if avail >= need_s - LOOP_HOLD_S or avail < 1.5:
+        # 只差几帧（录好的口播和场景一样长时最常见）：不从头再放，由调用方定住最后一帧
         return src, start_s
     x = min(LOOP_XFADE_S, avail / 4.0)
     n = max(2, min(8, int(-(-(need_s - x) // (avail - x)))))
@@ -135,8 +143,12 @@ def _prepare_clean_clip(
     is_img = src.suffix.lower() in _IMG_EXTS
     g = None if grade_id == "none" else (COLOR_GRADES.get(grade_id) or COLOR_GRADES["documentary_dark"])
     frames = max(1, int(exact_frames)) if exact_frames is not None else max(1, int(round(duration_s * fps)))
+    hold_tail = False
     if not is_img:
         src, start_s = _looped_source(src, start_s, frames / fps, out.parent, out.stem, fps)
+        total_src = clip_guard.source_duration(src)
+        # 素材只差最后几帧：定住最后一帧，不让 -stream_loop 从头再放（接缝那一帧跳回开头）
+        hold_tail = bool(total_src) and (total_src - max(0.0, start_s)) < frames / fps + 0.05
     fx, fy = max(0.15, min(0.85, focus_xy[0])), max(0.15, min(0.85, focus_xy[1]))
     subject: Optional[Dict[str, Any]] = None
     if subject_framing and not is_img:
@@ -155,6 +167,7 @@ def _prepare_clean_clip(
     parts = [
         # 按帧数截的段从第 0 帧起就要有画面：入点落在源片两帧之间时，补上开头那一帧
         f"fps={fps}:start_time=0" if exact_frames is not None else f"fps={fps}",
+        *([f"tpad=stop_mode=clone:stop_duration={LOOP_HOLD_S + 0.2:.2f}"] if hold_tail else []),
         f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
         # 源片和目标画幅比例不同时，多出来的那一边按 focus_xy 取（不再一律取正中：竖屏口播塞进横窗时正中是下巴）
         f"crop={sw}:{sh}:x='(iw-{sw})*{fx:.3f}':y='(ih-{sh})*{fy:.3f}'",
@@ -176,15 +189,12 @@ def _prepare_clean_clip(
             parts[-1] = f"crop={sw}:{sh}:x='(iw-{sw})*{fx:.3f}':y='max(0,min(ih-{sh},ih*{sy:.4f}-{sh}/2))'"
             fy = max(0.0, min(1.0, (sy * full_h - y0) / sh))
     if extra_push > 0.005:
-        if push_pct_per_s >= 0:
-            cw = f"round({sw}-({sw}-{width})*min(1,n/{frames}))"
-            ch = f"round({sh}-({sh}-{height})*min(1,n/{frames}))"
-        else:
-            cw = f"round({width}+({sw}-{width})*min(1,n/{frames}))"
-            ch = f"round({height}+({sh}-{height})*min(1,n/{frames}))"
-        cx = f"round(max(0,min(iw-ow,iw*{fx:.3f}-ow/2)))"
-        cy = f"round(max(0,min(ih-oh,ih*{fy:.3f}-oh/2)))"
-        parts.append(f"crop=w='{cw}':h='{ch}':x='{cx}':y='{cy}'")
+        # 推拉要逐帧变取景：crop 的宽高只在开头算一次（写成随帧数变的式子也不动），按帧缩放窗口见 ffmpeg_compat
+        full, tight = "1", f"{sw / width:.6f}"
+        parts.append(ffmpeg_compat.push_zoom_filter(
+            width=width, height=height, fps=fps, frames=frames,
+            start_zoom=full if push_pct_per_s >= 0 else tight, end_zoom=tight if push_pct_per_s >= 0 else full, fx=fx, fy=fy,
+        ))
     else:
         cx = f"round(max(0,min(iw-{width},iw*{fx:.3f}-{width}/2)))"
         cy = f"round(max(0,min(ih-{height},ih*{fy:.3f}-{height}/2)))"
@@ -202,7 +212,7 @@ def _prepare_clean_clip(
     if is_img:
         cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(src)]
     else:
-        cmd += ["-stream_loop", "-1", "-ss", f"{max(0.0, start_s):.3f}", "-i", str(src)]
+        cmd += [*([] if hold_tail else ["-stream_loop", "-1"]), "-ss", _seek(start_s, fps), "-i", str(src)]
     cmd += [
         *(["-frames:v", str(frames)] if exact_frames is not None else ["-t", f"{duration_s:.3f}"]),
         "-vf", ",".join(parts),
@@ -355,7 +365,7 @@ def _prepare_presenter_pip_clip(
     ffmpeg_compat.run(
         [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-stream_loop", "-1", "-ss", f"{max(0.0, start_s):.3f}", "-i", str(src),
+            "-stream_loop", "-1", "-ss", _seek(start_s, fps), "-i", str(src),
             "-loop", "1", "-framerate", str(fps), "-i", str(mask),
             "-filter_complex", fc, "-map", "[v]",
             "-frames:v", str(max(1, int(frames))), "-an",
@@ -584,7 +594,7 @@ def _render_fe_13_vertical_shell_presenter(
         ffmpeg_compat.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-stream_loop", "-1", "-ss", f"{a:.6f}", "-i", str(src),
+                "-stream_loop", "-1", "-ss", _seek(a, fps), "-i", str(src),
                 *(["-loop", "1", "-framerate", str(fps), "-i", str(pip_mask)] if mode == "viewport_pip" else []),
                 "-frames:v", str(n_frames),
                 "-filter_complex", fc,

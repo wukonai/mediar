@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-KINDS = ("videos", "covers", "media", "footage", "audio", "avatar", "research", "publish", "support")
+KINDS = ("videos", "previews", "covers", "media", "footage", "audio", "avatar", "research", "publish", "support")
 
 
 def settings_path() -> Path:
