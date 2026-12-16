@@ -4765,9 +4765,13 @@ class Skills:
             have = ctx.get("summary")
             have = [have] if isinstance(have, str) else (list(have) if isinstance(have, (list, tuple)) else [])
             ctx["summary"] = [str(x) for x in have] + ["上期复盘要改的一件事：" + str(lr["next_change"])]
+        media_s = None
+        if not duration_s:   # 有录好的口播就量它多长：成片跟着录音走，访谈不用再问时长
+            from studio import media_profile as studio_media_profile
+            media_s = studio_media_profile.recording_seconds(media_inputs)
         iv = studio_interview.start(request or "", script=script, media_inputs=media_inputs, platform=platform, duration_s=duration_s,
                                     stage=stage or "brief", context=ctx or None,
-                                    topic=(grow.get("topic") or {}).get("one_thing"))
+                                    topic=(grow.get("topic") or {}).get("one_thing"), media_duration_s=media_s)
         self._interview_id = iv["id"]
         return iv, grow
 

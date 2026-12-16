@@ -56,7 +56,7 @@ description: 用 mediar 从口播稿和素材做一条新视频（9:16 竖屏或
 规划会从这十种里选一种，按口播逐句往里填画面，不用你手挑：
 
 - `FE_12_evidence_over_presenter`：横屏真人口播，证据图、数据卡、关键词按口播浮出，主讲缩成边上的小圆窗；
-- `FE_13_vertical_shell_presenter`：竖屏口播外壳，常驻标题和章节条；
+- `FE_13_vertical_shell_presenter`：竖屏口播，主讲铺满画面，大字卡压在画面下部，常驻标题和章节条；放证据时主讲缩成贴边的小圆窗（规格写 `shell_layout: "dock"` 是上面主讲、下面一条深色区放卡片的上下分区）；
 - `FE_14_whiteboard_progressive`：知识白板 / 黑板，一步步写出来；
 - `FE_15_meme_essay_stream`：纯配音、黑底大字硬切的锐评，证据盖章；
 - `FE_16_cinema_letterbox_commentary`：宽银幕黑边的影视解说；

@@ -153,3 +153,67 @@ def find_subject(
     at = round(pos, 4) if clear else 0.5
     return {"x": at if axis == "x" else 0.5, "y": at if axis == "y" else 0.5, "axis": axis, "clear": clear,
             "coverage": round(coverage, 3), "mass": round(mass, 3), "gain": round(min(gain, 999.0), 2), "src_size": [sw, sh]}
+
+
+_HEAD_STILL_MAX = 0.02    # 头顶以上那一段的变化占全段不到这么多，才算头顶上面是不动的背景
+_HEAD_MIN_TOP = 0.06      # 头顶至少离画面上沿这么远（最上面一行就在动：多半是镜头在动或人顶到了边，说明不了头在哪儿）
+_HEADROOM = 0.06          # 窗口里头顶上面留的空，占窗口高的比例
+
+
+def _probe_duration(path: Path) -> Optional[float]:
+    try:
+        res = ffmpeg_compat.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                                capture_output=True, text=True, check=True)
+        d = float((res.stdout or "").strip() or 0)
+        return d if d > 0 else None
+    except Exception:
+        return None
+
+
+def head_window(
+    path: Path,
+    *,
+    win_frac: float,
+    start_s: float = 0.0,
+    dur_s: Optional[float] = None,
+    src_size: Optional[Tuple[int, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """主讲缩成小圆窗时，竖着取哪一段把头放进去（窗口高占源画面高的 ``win_frac``）。
+
+    口播多半是人对着镜头、背景不动：从上往下数，开始有变化的那一行就是头顶。两条都满足才算数：头顶以上那一段
+    基本不动（整幅画面都在变是镜头在动，说明不了头在哪儿）；头顶离画面上沿有点距离。算数时把头顶放在窗口上沿往下
+    ``_HEADROOM`` 个窗口高的地方，返回 ``{"y": 窗口中心占源画面高的比例, "head_top", "still_above", "src_size"}``；
+    不算数、取不到画面、静止的图片返回 ``None``，调用方照原来的取景走。``dur_s`` 不给时看整条（帧均匀取在全片）。
+    """
+    path = Path(path)
+    if path.suffix.lower() in _IMG_EXTS or not (0.0 < float(win_frac) < 1.0):
+        return None
+    size = src_size or probe_size(path)
+    dur = dur_s if dur_s and dur_s > 0 else _probe_duration(path)
+    if not size or not dur:
+        return None
+    sw, sh = size
+    aw = _ANALYZE_W
+    ah = max(12, min(160, int(round(aw * sh / sw))))
+    n = max(_MIN_FRAMES, min(_MAX_FRAMES, int(round(dur * _FRAMES_PER_S))))
+    frames = [f for f in _sample_frames(path, start_s, dur, aw, ah, n) if len(f) == aw * ah]
+    if len(frames) < 2:
+        return None
+    motion, _ = _motion(frames, aw, ah)
+    rows = [sum(motion[y * aw:(y + 1) * aw]) for y in range(ah)]
+    total = sum(rows)
+    if total <= 1e-9:
+        return None
+    acc, top = 0.0, 0
+    for y, v in enumerate(rows):
+        if acc + v > total * _HEAD_STILL_MAX:
+            top = y
+            break
+        acc += v
+    head_top = top / ah
+    if head_top < _HEAD_MIN_TOP:
+        return None
+    w = float(win_frac)
+    centre = head_top - _HEADROOM * w + w / 2.0
+    centre = max(w / 2.0, min(1.0 - w / 2.0, centre))
+    return {"y": round(centre, 4), "head_top": round(head_top, 4), "still_above": round(acc / total, 4), "src_size": [sw, sh]}
