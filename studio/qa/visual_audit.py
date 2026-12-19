@@ -51,13 +51,13 @@ _OCR_SWIFT_SRC = (
     "          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }\n"
     "    let req = VNRecognizeTextRequest()\n"
     "    req.usesCPUOnly = true\n"
-    "    req.recognitionLevel = .fast\n"
+    "    req.recognitionLevel = .accurate\n"
     "    req.usesLanguageCorrection = false\n"
-    "    req.recognitionLanguages = [\"en-US\"]\n"
+    "    req.recognitionLanguages = [\"zh-Hans\", \"en-US\"]\n"
     "    let handler = VNImageRequestHandler(cgImage: cg, options: [:])\n"
-    "    try? handler.perform([req])\n"
+    "    do { try handler.perform([req]) } catch { continue }\n"
     "    for obs in (req.results ?? []) {\n"
-    "        if let cand = obs.topCandidates(1).first, cand.confidence >= 0.45 {\n"
+    "        if let cand = obs.topCandidates(1).first, cand.confidence >= 0.25 {\n"
     "            print(cand.string)\n"
     "        }\n"
     "    }\n"
@@ -66,17 +66,17 @@ _OCR_SWIFT_SRC = (
 
 
 def _ensure_ocr_runner() -> Optional[List[str]]:
-    """Compile and cache native macOS Vision OCR helper binary (~0.25s batch instead of slow JIT)."""
-    bin_path = Path(tempfile.gettempdir()) / "mediar_vision_ocr_v2"
+    """Compile and cache native macOS Vision OCR helper binary (accurate, zh-Hans + en-US, usesCPUOnly)."""
+    bin_path = Path(tempfile.gettempdir()) / "mediar_vision_ocr_v3"
     if bin_path.is_file() and os.access(bin_path, os.X_OK):
         return [str(bin_path)]
     swiftc = shutil.which("swiftc")
     if swiftc:
-        src_path = Path(tempfile.gettempdir()) / "mediar_vision_ocr_v2.swift"
-        tmp_bin = Path(tempfile.gettempdir()) / f"mediar_vision_ocr_v2.{os.getpid()}"
+        src_path = Path(tempfile.gettempdir()) / "mediar_vision_ocr_v3.swift"
+        tmp_bin = Path(tempfile.gettempdir()) / f"mediar_vision_ocr_v3.{os.getpid()}"
         try:
             src_path.write_text(_OCR_SWIFT_SRC, encoding="utf-8")
-            cr = subprocess.run([swiftc, "-O", str(src_path), "-o", str(tmp_bin)], capture_output=True, text=True, timeout=30)
+            cr = subprocess.run([swiftc, "-O", str(src_path), "-o", str(tmp_bin)], capture_output=True, text=True, timeout=60)
             if cr.returncode == 0 and tmp_bin.is_file():
                 os.replace(tmp_bin, bin_path)
                 return [str(bin_path)]
@@ -92,19 +92,23 @@ def _ensure_ocr_runner() -> Optional[List[str]]:
 
 
 def _is_readable_ocr(line: str) -> bool:
-    if not line or len(line) < 3:
+    if not line or len(line) < 2:
         return False
-    # Filter CJK/symbol mojibake emitted by Vision .fast when scanning dense non-Latin glyphs
-    if "\ufffd" in line or not re.search(r"[A-Za-z]{3,}", line):
+    if "\ufffd" in line:
         return False
-    clean_chars = sum(1 for ch in line if ch.isalnum() or ch in " .,-:/@&()'")
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", line))
+    if not has_cjk and not re.search(r"[A-Za-z0-9]{2,}", line):
+        return False
+    clean_chars = sum(1 for ch in line if ch.isalnum() or ch in " .,-:/@&()'：，。、“”《》")
     return clean_chars / max(1, len(line)) >= 0.78
 
 
 def extract_ocr_text(image_paths: Path | Sequence[Path], *, max_lines: int = 12, timeout_s: float = 8.0) -> List[str]:
-    """Extract readable Latin/ASCII banner & watermark text using compiled macOS Vision OCR (.fast + usesCPUOnly).
+    """Extract readable banner & watermark text (Chinese + Latin) using compiled macOS Vision OCR.
 
-    Avoids AppKit / ANE headless deadlocks and returns `[]` cleanly on non-macOS hosts or any error.
+    ``accurate`` + ``zh-Hans`` for each image in its own process (one process handling several images with
+    `.accurate` intermittently fails with e5rtError); avoids AppKit / ANE headless deadlocks and returns
+    `[]` cleanly on non-macOS hosts or any error.
     """
     if isinstance(image_paths, (str, Path)):
         paths = [Path(image_paths)]
@@ -116,19 +120,24 @@ def extract_ocr_text(image_paths: Path | Sequence[Path], *, max_lines: int = 12,
     runner = _ensure_ocr_runner()
     if not runner:
         return []
-    try:
-        r = subprocess.run(
-            [*runner, *valid],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
+    lines: List[str] = []
+    seen: set[str] = set()
+    for p in valid:
+        if len(lines) >= max_lines:
+            break
+        try:
+            r = subprocess.run(
+                [*runner, p],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(8.0, float(timeout_s)),
+            )
+        except Exception:
+            continue
         if r.returncode != 0 or not r.stdout:
-            return []
-        lines: List[str] = []
-        seen: set[str] = set()
+            continue
         for ln in r.stdout.splitlines():
             clean = re.sub(r"\s+", " ", ln).strip()
             if clean in seen or not _is_readable_ocr(clean):
@@ -137,9 +146,36 @@ def extract_ocr_text(image_paths: Path | Sequence[Path], *, max_lines: int = 12,
             lines.append(clean[:80])
             if len(lines) >= max_lines:
                 break
-        return lines
-    except Exception:
+    return lines
+
+
+def sample_video_ocr_lines(video_path: Path, *, sample_interval_s: float = 4.0, max_frames: int = 12) -> List[str]:
+    """每隔 sample_interval_s 从成片抽一帧做本机 Apple Vision OCR，返回按「时间+文字」的行（没有可用识别就 []）。"""
+    vp = Path(video_path)
+    if not vp.is_file():
         return []
+    info = _probe_basic(vp)
+    dur = float(info.get("duration_s") or 0.0)
+    step = max(0.5, float(sample_interval_s))
+    times = []
+    t = min(1.0, max(0.2, dur / 2)) if dur else 0.5
+    while (not dur) or t < dur - 0.15:
+        times.append(round(t, 2))
+        if len(times) >= max_frames:
+            break
+        t += step
+    if not times:
+        times = [0.5]
+    out: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="mediar_frame_ocr_") as td:
+        for idx, at_s in enumerate(times):
+            fp = Path(td) / f"f{idx:02d}.jpg"
+            if not _sample_video_frame(vp, fp, at_s):
+                continue
+            lines = extract_ocr_text(fp, max_lines=10, timeout_s=12.0)
+            for ln in lines:
+                out.append(f"@{at_s:.1f}s {ln}")
+    return out
 
 
 def _probe_basic(media_path: Path) -> Dict[str, Any]:
@@ -372,6 +408,30 @@ def compact_contact_sheet_jpg(png_path: Path, *, max_bytes: int = 520_000) -> Pa
     return jpg_p if jpg_p.is_file() else png_p
 
 
+def scene_media_refs(sc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every media path a scene actually renders: bg_media plus FE props (src_media / compare / speakers / clips)."""
+    props = sc.get("props") if isinstance(sc.get("props"), dict) else {}
+    refs: List[Dict[str, Any]] = []
+    if sc.get("bg_media"):
+        refs.append({"key": "bg", "raw": sc.get("bg_media"), "start_s": round(float(sc.get("bg_start_s") or 0.0), 1)})
+    for k in ("src_media", "aroll_media", "left_media", "compare_media_a", "compare_media_b",
+              "speaker_a_media", "speaker_b_media", "pip_media"):
+        v = props.get(k)
+        if v:
+            refs.append({"key": k, "raw": v, "start_s": round(float(props.get("start_s") or 0.0), 1)})
+    clips = props.get("clips")
+    if isinstance(clips, list):
+        for item in clips:
+            if isinstance(item, dict):
+                v = item.get("media") or item.get("path")
+                st = round(float(item.get("start_s", 0.0) or 0.0), 1)
+            else:
+                v, st = item, 0.0
+            if v:
+                refs.append({"key": "clips", "raw": v, "start_s": st})
+    return refs
+
+
 def _is_real_video_val(bg: Any) -> bool:
     if not bg:
         return False
@@ -413,8 +473,8 @@ def audit_manifest_media(manifest: Optional[Dict[str, Any]], *, max_ocr_clips: i
 
     for sc in scenes:
         sid = str(sc.get("id") or "")
-        tid_s = str(sc.get("template_id") or "")
-        if tid_s.startswith("FE_") or sc.get("avatar_media") or _is_real_video_val(sc.get("bg_media")):
+        refs = scene_media_refs(sc)
+        if sc.get("avatar_media") or any(_is_real_video_val(r["raw"]) for r in refs):
             real_video_scenes += 1
         caps = sc.get("captions")
         if isinstance(caps, list) and caps:
@@ -428,28 +488,28 @@ def audit_manifest_media(manifest: Optional[Dict[str, Any]], *, max_ocr_clips: i
             if ratio == "9x16" and len(re.sub(r"\s+", "", ctext)) > 18:
                 long_caption_scenes.append(sid)
 
-        bg = sc.get("bg_media")
-        if not bg:
-            prev_bg_key = ""
-            continue
-        if isinstance(bg, dict):
-            key = json.dumps(bg, sort_keys=True, ensure_ascii=False)
-            p_cand = None
-        else:
-            p_cand = Path(str(bg)).expanduser()
-            key = p_cand.name if p_cand.name else str(bg)
-            if p_cand.is_file():
-                bg_paths[key] = p_cand
-        if key and key == prev_bg_key:
-            consecutive_dup_scenes.append(sid)
-        prev_bg_key = key
-        usage[key] += 1
-        st = round(float(sc.get("bg_start_s") or 0.0), 1)
-        slice_usage[(key, st)] += 1
         alpha = sc.get("canvas_alpha")
         min_alpha = 0.50 if str(sc.get("canvas_id") or "") in _DARK_CANVAS_IDS else 0.72
         if alpha is not None and 0.05 < float(alpha) < min_alpha and not sc.get("omit_background"):
             low_alpha_scenes.append(sid)
+        if not refs:
+            prev_bg_key = ""
+            continue
+        for r in refs:
+            raw = r["raw"]
+            if isinstance(raw, dict):
+                key = json.dumps(raw, sort_keys=True, ensure_ascii=False)
+                p_cand = None
+            else:
+                p_cand = Path(str(raw)).expanduser()
+                key = p_cand.name if p_cand.name else str(raw)
+                if p_cand.is_file():
+                    bg_paths[key] = p_cand
+            if key and key == prev_bg_key:
+                consecutive_dup_scenes.append(sid)
+            prev_bg_key = key
+            usage[key] += 1
+            slice_usage[(key, float(r["start_s"]))] += 1
 
     bg_scenes = sum(usage.values())
     unique_bg = len(usage)

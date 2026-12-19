@@ -11,7 +11,11 @@ from typing import Any, Dict, List, Optional
 
 from studio import brain_client, ffmpeg_compat
 from studio.audio.audio_mix import measure_loudness
-from studio.qa.visual_audit import audit_manifest_media, compact_contact_sheet_jpg
+from studio.qa.visual_audit import (
+    audit_manifest_media,
+    compact_contact_sheet_jpg,
+    sample_video_ocr_lines,
+)
 
 
 def check_platform_compliance(
@@ -28,7 +32,19 @@ def check_platform_compliance(
         sp = Path(project_dir) / "script.md"
         if sp.is_file():
             text = sp.read_text(encoding="utf-8")
-    return brain_client.check_compliance(script_text=text or "", platforms=platforms)
+    ocr_lines: List[str] = []
+    if ocr_frames and video_path and Path(video_path).is_file():
+        # 画面 OCR 只在客户端本机做（Apple Vision），上传到云端的只有识别出来的文字，不是 MP4 文件
+        ocr_lines = sample_video_ocr_lines(Path(video_path), sample_interval_s=sample_interval_s)
+    res = brain_client.check_compliance(script_text=text or "", platforms=platforms, ocr_lines=ocr_lines or None)
+    if ocr_frames:
+        res["ocr_scan"] = {
+            "ran": bool(ocr_lines),
+            "frames_or_lines": len(ocr_lines),
+            "skipped": not ocr_lines,
+            "reason": "" if ocr_lines else "本机没有可用的画面文字识别（或成片没有可抽帧的画面）",
+        }
+    return res
 
 
 def check_script_text(
@@ -253,6 +269,7 @@ def review_video(
     *,
     manifest_path: Optional[Path] = None,
     out_grid: Optional[Path] = None,
+    ocr_frames: bool = False,
 ) -> Dict[str, Any]:
     """本地提取技术指标与审片拼图，交由云端大脑执行完播与审美综合评分。"""
     vp = Path(video_path).resolve()
@@ -372,6 +389,20 @@ def review_video(
         "contact_sheet_jpg": str(grid_jpg),
     }
     res = brain_client.score_video_review(probe_info, manifest=manifest)
+    if ocr_frames:
+        # 画面 OCR 合规：本机抽帧识别，只把识别出的文字送云端按六平台规则查（台标 / 股票代码 / 图库水印）
+        platform = str((manifest or {}).get("platform") or ("douyin" if height > width else "bilibili"))
+        comp = check_platform_compliance(video_path=vp, ocr_frames=True, platforms=[platform] if platform else None)
+        res["ocr_compliance"] = comp
+        fails_ocr = [f for f in (comp.get("findings") or []) if f.get("level") == "FAIL"]
+        if fails_ocr:
+            res["ok"] = False
+            res.setdefault("fails", []).extend(
+                f"[{f.get('code')}] {f.get('summary')}" for f in fails_ocr
+            )
+            grade = res.get("quality_score", {}).get("grade")
+            if grade in ("S", "A", "B"):
+                res["quality_score"]["grade"] = "C"
     if grid_jpg.is_file():
         res.setdefault("contact_sheet_jpg", str(grid_jpg))
     return res

@@ -291,11 +291,13 @@ def resolve_anchors(node: Any, times: CharTimes, *, duration_s: float) -> int:
                 hi = float(anc["max_len"]) if anc.get("max_len") is not None else None
                 if anc.get("yield"):
                     lo = None    # 收场是让给下一张的那一刻：不按最短停留往后拉
+                if lo is not None and hi is not None and hi < lo:
+                    hi = lo
                 if lo is not None and a1 - a0 < lo:
                     a1 = min(float(duration_s), a0 + lo)
                     a0 = max(0.0, min(a0, a1 - lo))
                 if hi is not None and a1 - a0 > hi:
-                    a1 = a0 + hi
+                    a1 = min(float(duration_s), a0 + hi)
                 node["t0"], node["t1"] = round(a0, 3), round(max(a0, a1), 3)
             except (TypeError, ValueError):
                 pass

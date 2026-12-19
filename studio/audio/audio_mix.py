@@ -157,7 +157,10 @@ def mix_studio_audio(
 
         valid_drops: List[tuple[float, float]] = []
         for de in (drop_events or []):
-            at_s = float(de.get("at_s", -1.0))
+            try:
+                at_s = float(de.get("at_s", -1.0))
+            except (TypeError, ValueError):
+                continue
             d_dur = max(0.05, min(3.0, float(de.get("dur_s", 0.4))))
             if 0.0 <= at_s < total - 0.05:
                 valid_drops.append((round(at_s, 3), round(min(total, at_s + d_dur), 3)))
@@ -202,7 +205,12 @@ def mix_studio_audio(
         bed_labels.append("[bb0]")
 
         # 3. Beat / event-anchored SFX events
-        valid_events = [e for e in (sfx_events or []) if 0.0 <= float(e.get("at_s", -1)) < total - 0.05]
+        def _ev_at(e: Any) -> float:
+            try:
+                return float((e or {}).get("at_s", -1.0))
+            except (TypeError, ValueError):
+                return -1.0
+        valid_events = [e for e in (sfx_events or []) if 0.0 <= _ev_at(e) < total - 0.05]
         if valid_events:
             sfx_pack = ensure_sfx_pack(wdir / "sfx_pack")
             for k, ev in enumerate(valid_events[:48]):

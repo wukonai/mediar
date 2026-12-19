@@ -926,6 +926,109 @@ def test_audit_regressions(tmp: Path) -> None:
           r.returncode == 0 and len(raw) > 33 and raw[25] == 6 and same and alpha and set(alpha) == {255}, r.stderr[-300:])
 
 
+def test_audit_regressions_batch2(tmp: Path) -> None:
+    """12-16 核心逻辑审核（第二轮）：帧数取整、循环素材不再被冻住、字幕最短停留、锚点夹取、混音坏事件。"""
+    print("\n== 审核后的回归（本机这一半，第二批）==")
+    from studio import director as D
+    from studio.audio import audio_mix
+    from studio.engines import footage_edit as FE
+
+    check("_n_frames 四舍五入 half-up（2.15*30=64.5→65，Python round 会给 64）", FE._n_frames(2.15, 30) == 65 and FE._n_frames(0.001, 30) == 1, f"{FE._n_frames(2.15, 30)} {FE._n_frames(0.001, 30)}")
+
+    caps = [{"t0": 0.0, "t1": 1.0, "text": "一"}, {"t0": 1.0, "t1": 1.0, "text": "二"}, {"t0": 1.0, "t1": 1.5, "text": "三"}]
+    D._unoverlap_captions(caps)
+    check("字幕同一刻起来 / 零时长：每行至少停 0.08 秒，前一行收在后一行出来为止，时间不回退",
+          all(c["t1"] - c["t0"] >= 0.08 - 1e-9 for c in caps) and all(c["t1"] <= n["t0"] + 1e-9 for c, n in zip(caps, caps[1:]))
+          and all(c["t0"] <= c["t1"] for c in caps), str(caps))
+
+    # 锚点夹取：max_len < min_len 时按 min_len 兜底；a0+max_len 超过片长时夹到 duration_s
+    times = [(0.5 + 0.1 * k, 0.6 + 0.1 * k) for k in range(60)]
+    n_wrap = {"t0": 0.0, "t1": 0.0, "anchor": {"t0": {"c": 5, "edge": "s"}, "t1": {"c": 6, "edge": "e"}, "min_len": 2.0, "max_len": 1.0}}
+    anchors.resolve_anchors(n_wrap, times, duration_s=12.0)
+    check("锚点：max_len 比 min_len 还小，按 min_len 算（不是先拉长再砍回 max_len）", abs((n_wrap["t1"] - n_wrap["t0"]) - 2.0) < 1e-3, str(n_wrap))
+    n_tail = {"t0": 0.0, "t1": 0.0, "anchor": {"t0": {"c": 5, "edge": "s"}, "t1": {"c": 56, "edge": "e"}, "max_len": 3.0}}
+    anchors.resolve_anchors(n_tail, times, duration_s=3.5)
+    check("锚点：按 max_len 截断后不超过片长（1.0+3.0=4.0 夹到 3.5）", n_tail["t1"] <= 3.5 + 1e-6 and abs(n_tail["t1"] - 3.5) < 1e-6, str(n_tail))
+
+    # 混音：坏事件（at_s 是 None / 字符串、事件本身是 None）不该让整条混音崩
+    if not HAVE_FFMPEG:
+        return skip("混音坏事件 / 精确帧数 / 循环素材不冻结", "没有 ffmpeg")
+    mix_out = tmp / "audit_mix.wav"
+    try:
+        res = audio_mix.mix_studio_audio(
+            mix_out, 1.0, bgm_mood="none", sfx_events=[{"at_s": None}, {"at_s": "abc"}, None, {"at_s": 0.4, "sfx": "pop_subtle"}],
+            drop_events=[{"at_s": None}, {"at_s": 0.2, "dur_s": 0.2}], work_dir=tmp / "audit_mix_work",
+        )
+        ok_mix = mix_out.is_file() and mix_out.stat().st_size > 1000
+    except Exception as e:  # noqa: BLE001
+        ok_mix, res = False, repr(e)
+    check("混音：at_s 是 None / 非数字 / 事件是 None 时跳过那条，其余照混", ok_mix, str(res)[:200])
+
+    def n_frames(path: Path) -> int:
+        out = subprocess.check_output(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                       "stream=nb_read_frames", "-of", "csv=p=0", str(path)], text=True)
+        return int(out.strip())
+
+    src = tmp / "audit_b2_src.mp4"   # 2 秒，testsrc2，30 fps
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=2",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)]), check=True)
+    clip437 = tmp / "audit_b2_437.mp4"
+    FE._prepare_clean_clip(src, clip437, width=160, height=90, duration_s=4.37, fps=30, grade_id="none", push_pct_per_s=0.0, vignette=False)
+    check("按秒截改成 -frames:v：4.37 秒 @30fps 正好 131 帧（-t 写 4.370 会给 132 帧）", n_frames(clip437) == 131, str(n_frames(clip437)))
+
+    # 短素材（< 1.5 秒）以前放行回 -stream_loop 硬跳，现在也走叠化；段数不封顶，按需补齐
+    short = tmp / "audit_b2_short.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=0.6",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(short)]), check=True)
+    lsrc, lstart = FE._looped_source(short, 0.0, 5.0, tmp, "audit_b2_shortloop", 30)
+    looped_s = 0.0
+    if lsrc != short:
+        pr = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(lsrc)], text=True)
+        looped_s = float(pr.strip() or 0)
+    check("0.6 秒的短素材要放 5 秒：做成叠化循环（不是放行给 -stream_loop），加长版够 5 秒", lsrc != short and looped_s >= 5.0, f"{lsrc} {looped_s:.2f}s")
+
+    long_out = tmp / "audit_b2_long.mp4"
+    feat = FE._prepare_clean_clip(short, long_out, width=160, height=90, duration_s=20.0, fps=30, grade_id="none", push_pct_per_s=0.0, vignette=False)
+    # 段数上限 240 时 0.6 秒素材最多约 144 秒，20 秒要 200 段内；再要 200 秒（超过上限）时靠 -stream_loop 接上，后半不冻结
+    nf_long = n_frames(long_out)
+    check("循环加长后按帧数截：20 秒 @30fps 正好 600 帧（不冻结、不截短）", nf_long == 600, str(nf_long))
+
+    # 已循环素材（_looped_source 产出的加长版）不再 hold_tail：_prepare_clean_clip 的 hold_tail 只看原素材差值
+    longm = tmp / "audit_b2_short.mp4"
+    big_out = tmp / "audit_b2_big.mp4"
+    # 用一个小上限直接测 hold_tail 条件不成立的方法：_looped_source 返回新文件时 was_looped 为真
+    tmp_src = tmp / "audit_b2_065.mp4"
+    ffmpeg_compat.run(ffmpeg_compat.fix(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=0.65",
+                                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(tmp_src)]), check=True)
+    # 0.65 秒差 0.25 秒以内 → 原素材直接定住最后一帧（hold_tail）；差得更远 → 走循环，不定住
+    near_out = tmp / "audit_b2_near.mp4"
+    FE._prepare_clean_clip(tmp_src, near_out, width=160, height=90, duration_s=0.8, fps=30, grade_id="none", push_pct_per_s=0.0, vignette=False)
+    check("素材只差几帧（0.65→0.8 秒）：定住最后一帧补齐，正好 24 帧", n_frames(near_out) == 24, str(n_frames(near_out)))
+
+    # P2 中文 OCR：runner 用 accurate + zh-Hans，纯中文台标/水印行不再被「至少三个拉丁字母」的过滤规则丢掉
+    from studio.qa import visual_audit as VA
+    check("OCR 可读性过滤：纯中文台标「央视财经 特别报道」、中文水印「光厂 VJSHI」、中文股票代码行都保留，乱码丢掉",
+          VA._is_readable_ocr("央视财经 特别报道") and VA._is_readable_ocr("光厂 VJSHI 素材")
+          and VA._is_readable_ocr("股票代码：603613") and VA._is_readable_ocr("CCTV-2 财经")
+          and not VA._is_readable_ocr("Ã©Â\u00bf\ufffd") and not VA._is_readable_ocr("¥¥¥"), "")
+    check("OCR Swift 源码：accurate 级别 + zh-Hans,en-US 语言列表（中文台标 / 水印才认得出来）",
+          ".accurate" in VA._OCR_SWIFT_SRC and '"zh-Hans"' in VA._OCR_SWIFT_SRC and '"en-US"' in VA._OCR_SWIFT_SRC and "usesCPUOnly = true" in VA._OCR_SWIFT_SRC, "")
+
+    # P4 指标快照：锚点字段数/覆盖率、字幕最短与重叠、镜头事件数、响度/削波、质检与版面告警
+    snap = D._metrics_snapshot(
+        {"tts_meta": {"retimed": {"s01": {"fields": 12, "coverage": 1.0}}},
+         "scenes": [{"id": "s01", "captions": [{"t0": 0.0, "t1": 2.0}, {"t0": 2.1, "t1": 3.0}],
+                     "props": {"events": [{"t0": 0.2}, {"t0": 3.0}]}}]},
+        {"ok": True, "quality_score": {"score": 95, "grade": "S"}, "loudness": {"lufs": -15.3, "true_peak_db": -4.0, "lra": 1.1}, "fails": [], "warns": ["w"]},
+        {"s01": [{"kind": "viewport_overflow"}]}, {"clipping": False}, 12.3,
+    )
+    check("metrics 快照：锚点 / 字幕 / 镜头 / 响度削波 / 质检等级 / 版面告警齐全且数值对",
+          snap["anchors"]["fields"] == 12 and snap["captions"]["count"] == 2 and snap["captions"]["overlaps"] == 0
+          and snap["captions"]["under_min_s"] == 0 and snap["shot_events"] == 2 and snap["loudness"]["clipping"] is False
+          and snap["quality"]["grade"] == "S" and snap["layout"]["issues"] == 1 and snap["layout"]["kinds"] == {"viewport_overflow": 1},
+          str(snap))
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="mediar_anchor_test_"))
     try:
@@ -945,6 +1048,7 @@ def main() -> int:
         test_vertical_shell_full_layout(tmp)
         test_loop_crossfade(tmp)
         test_audit_regressions(tmp)
+        test_audit_regressions_batch2(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(_HOME, ignore_errors=True)

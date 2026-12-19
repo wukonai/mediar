@@ -69,6 +69,11 @@ def _build_kept_speech_segments(
     return segs or [(0.0, total_dur)]
 
 
+def _n_frames(dur: float, fps: int) -> int:
+    """按帧率取整到帧：四舍五入（half-up），与 chrome_html_renderer.mjs 的 Math.round 一致；Python 的 round 是银行家舍入。"""
+    return max(1, int(float(dur) * fps + 0.5))
+
+
 LOOP_XFADE_S = 0.5  # 素材比要用的这段短、得从头再放时，接缝处叠化多久
 LOOP_HOLD_S = 0.25  # 素材只比要用的短这么多以内：定住最后一帧补齐，不从头再放（不然最后半秒叠化回开头）
 
@@ -89,11 +94,16 @@ def _looped_source(src: Path, start_s: float, need_s: float, work: Path, name: s
     if not total:
         return src, start_s
     avail = total - max(0.0, start_s)
-    if avail >= need_s - LOOP_HOLD_S or avail < 1.5:
+    if avail <= 0.05:
+        return src, start_s
+    if avail >= need_s - LOOP_HOLD_S:
         # 只差几帧（录好的口播和场景一样长时最常见）：不从头再放，由调用方定住最后一帧
         return src, start_s
+    # 短素材（< 1.5 秒）也走叠化：以前放行回 -stream_loop，接缝处画面硬跳
     x = min(LOOP_XFADE_S, avail / 4.0)
-    n = max(2, min(8, int(-(-(need_s - x) // (avail - x)))))
+    # 每接一段净增 avail - x 秒；按需算段数，不封顶（封顶 8 段时短素材被静默截短）
+    n = max(2, int(-(-(need_s - x) // max(0.05, avail - x))) + 1)
+    n = min(n, 240)
     labels = "".join(f"[s{i}]" for i in range(n))
     fc = [f"[0:v]trim=start={max(0.0, start_s):.3f}:end={total:.3f},setpts=PTS-STARTPTS,fps={fps},format=yuv420p,split={n}{labels}"]
     length, prev = avail, "s0"
@@ -142,13 +152,17 @@ def _prepare_clean_clip(
     out.parent.mkdir(parents=True, exist_ok=True)
     is_img = src.suffix.lower() in _IMG_EXTS
     g = None if grade_id == "none" else (COLOR_GRADES.get(grade_id) or COLOR_GRADES["documentary_dark"])
-    frames = max(1, int(exact_frames)) if exact_frames is not None else max(1, int(round(duration_s * fps)))
+    frames = max(1, int(exact_frames)) if exact_frames is not None else _n_frames(duration_s, fps)
     hold_tail = False
     if not is_img:
+        src_orig = src
         src, start_s = _looped_source(src, start_s, frames / fps, out.parent, out.stem, fps)
+        was_looped = src != src_orig
         total_src = clip_guard.source_duration(src)
-        # 素材只差最后几帧：定住最后一帧，不让 -stream_loop 从头再放（接缝那一帧跳回开头）
-        hold_tail = bool(total_src) and (total_src - max(0.0, start_s)) < frames / fps + 0.05
+        # 素材只差最后几帧：定住最后一帧，不让 -stream_loop 从头再放（接缝那一帧跳回开头）。
+        # 已经做过叠化循环的素材不再定住：循环段数到顶仍不够长时继续 -stream_loop 接上，不把后半冻住
+        hold_tail = (not was_looped) and bool(total_src) and (total_src - max(0.0, start_s)) < frames / fps + 0.05
+        hold_need = max(0.05, frames / fps - (total_src - max(0.0, start_s)) + 0.1) if hold_tail else 0.0
     fx, fy = max(0.15, min(0.85, focus_xy[0])), max(0.15, min(0.85, focus_xy[1]))
     subject: Optional[Dict[str, Any]] = None
     if subject_framing and not is_img:
@@ -167,7 +181,7 @@ def _prepare_clean_clip(
     parts = [
         # 按帧数截的段从第 0 帧起就要有画面：入点落在源片两帧之间时，补上开头那一帧
         f"fps={fps}:start_time=0" if exact_frames is not None else f"fps={fps}",
-        *([f"tpad=stop_mode=clone:stop_duration={LOOP_HOLD_S + 0.2:.2f}"] if hold_tail else []),
+        *([f"tpad=stop_mode=clone:stop_duration={hold_need:.2f}"] if hold_tail else []),
         f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
         # 源片和目标画幅比例不同时，多出来的那一边按 focus_xy 取（不再一律取正中：竖屏口播塞进横窗时正中是下巴）
         f"crop={sw}:{sh}:x='(iw-{sw})*{fx:.3f}':y='(ih-{sh})*{fy:.3f}'",
@@ -214,7 +228,8 @@ def _prepare_clean_clip(
     else:
         cmd += [*([] if hold_tail else ["-stream_loop", "-1"]), "-ss", _seek(start_s, fps), "-i", str(src)]
     cmd += [
-        *(["-frames:v", str(frames)] if exact_frames is not None else ["-t", f"{duration_s:.3f}"]),
+        # 一律按帧数截：-t 写毫秒会在 30 fps 下把很多时长四舍五入多出 1 帧
+        "-frames:v", str(frames),
         "-vf", ",".join(parts),
         "-an",
         "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
@@ -232,7 +247,7 @@ def _fe12_segments(p: Dict[str, Any], dur: float, fps: int) -> List[Dict[str, An
     ``cutaways``（这一段整屏换成别的片段，声音不断）；旧规格只有 ``cut_times_s``，隔一个镜头推一档。
     """
     def snap(t: float) -> float:
-        return round(max(0.0, min(dur, float(t))) * fps) / fps
+        return int(max(0.0, min(dur, float(t))) * fps + 0.5) / fps
 
     presenter_x = float(p.get("presenter_x") or 0.5)
     rows: List[Dict[str, Any]] = []
@@ -279,7 +294,7 @@ def _fe12_segments(p: Dict[str, Any], dur: float, fps: int) -> List[Dict[str, An
     edges = sorted({0.0, snap(dur), *(r["t0"] for r in rows), *(c["t0"] for c in cutaways), *(c["t1"] for c in cutaways)})
     segs: List[Dict[str, Any]] = []
     for a, b in zip(edges[:-1], edges[1:]):
-        n_frames = int(round((b - a) * fps))      # 起止都在帧上，这就是这一段的帧数；出片按它截，不按秒
+        n_frames = max(1, int((b - a) * fps + 0.5))      # 起止都在帧上，这就是这一段的帧数；出片按它截，不按秒
         if n_frames < 1:
             continue
         cut = next((c for c in cutaways if c["t0"] <= a < c["t1"]), None)
@@ -446,7 +461,7 @@ def _render_fe_12_evidence_over_presenter(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(lst),
-                "-t", f"{dur:.3f}",
+                "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -462,10 +477,10 @@ def _fe13_mode_rows(modes: Any, dur: float, fps: int) -> List[Dict[str, Any]]:
     画面层按 ``frames`` 一段段出，画外壳的那层按 ``t0`` / ``t1`` 换形态，两边在同一帧换。不到两帧的缝并给前一段，
     相邻两段形态一样的合成一段。
     """
-    total_n = max(1, int(round(dur * fps)))
+    total_n = _n_frames(dur, fps)
 
     def snap_n(t: Any) -> int:
-        return max(0, min(total_n, int(round(float(t) * fps))))
+        return max(0, min(total_n, int(float(t) * fps + 0.5)))
 
     rows: List[Tuple[int, int, str]] = []
     cur_n = 0
@@ -617,7 +632,7 @@ def _render_fe_13_vertical_shell_presenter(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(lst),
-                "-t", f"{dur:.3f}",
+                "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -748,7 +763,7 @@ def _render_fe_16_cinema_letterbox_commentary(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-f", "concat", "-safe", "0", "-i", str(lst),
-                    "-t", f"{dur:.3f}",
+                    "-frames:v", str(_n_frames(dur, fps)),
                     "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                     "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                     str(mid_mp4),
@@ -763,7 +778,7 @@ def _render_fe_16_cinema_letterbox_commentary(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", str(mid_mp4),
-                    "-t", f"{dur:.3f}",
+                    "-frames:v", str(_n_frames(dur, fps)),
                     "-filter_complex", fc,
                     "-map", "[v]", "-an",
                     "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
@@ -788,7 +803,7 @@ def _render_fe_16_cinema_letterbox_commentary(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", str(mid_one),
-                    "-t", f"{dur:.3f}",
+                    "-frames:v", str(_n_frames(dur, fps)),
                     "-filter_complex", fc,
                     "-map", "[v]", "-an",
                     "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
@@ -818,7 +833,8 @@ def _make_solid_canvas(
     ffmpeg_compat.run(
         [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c={hex_color}:s={width}x{height}:r={fps}:d={dur:.3f}",
+            "-f", "lavfi", "-i", f"color=c={hex_color}:s={width}x{height}:r={fps}",
+            "-frames:v", str(_n_frames(dur, fps)),
             "-an",
             "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
             "-pix_fmt", "yuv420p", "-colorspace", "bt709",
@@ -891,9 +907,9 @@ def _screen_zoom_filter(plan: List[Dict[str, Any]], *, dur: float, width: int, h
     x_terms: List[str] = []
     y_terms: List[str] = []
     for ev in plan:
-        f0 = max(1, int(round(ev["t0"] * fps)))
-        f1 = max(f0 + 6, int(round(ev["t1"] * fps)))
-        fr = max(2, int(round(max(0.18, min((ev["t1"] - ev["t0"]) * 0.35, 0.40)) * fps)))
+        f0 = max(1, int(float(ev["t0"]) * fps + 0.5))
+        f1 = max(f0 + 6, int(float(ev["t1"]) * fps + 0.5))
+        fr = max(2, int(max(0.18, min((ev["t1"] - ev["t0"]) * 0.35, 0.40)) * fps + 0.5))
         env = (
             f"if(lt(on,{f0}),0,"
             f"if(lt(on,{f0 + fr}),0.5-0.5*cos(PI*(on-{f0})/{fr}),"
@@ -932,18 +948,20 @@ def _render_fe_17_screen_demo_zoom(
     seg_dir = work_dir / f"{sc['id']}_fe17"
     seg_dir.mkdir(parents=True, exist_ok=True)
 
+    frames_dur = _n_frames(dur, fps)
     if src and src.is_file():
         norm = _prepare_clean_clip(
             src,
             seg_dir / "screen_norm.mp4",
             width=width,
             height=height,
-            duration_s=dur + 0.1,
+            duration_s=dur,
             start_s=float(p.get("start_s", 0.0)),
             fps=fps,
             grade_id="none",
             push_pct_per_s=0.0,
             vignette=False,
+            exact_frames=frames_dur,
         )
         zoom_events = [dict(e) for e in (p.get("zoom_events") or []) if isinstance(e, dict)]
         plan = _plan_screen_zooms(norm, zoom_events, dur, width=width, height=height)
@@ -954,7 +972,7 @@ def _render_fe_17_screen_demo_zoom(
             ffmpeg_compat.run(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(norm), "-vf", vf, "-t", f"{dur:.3f}",
+                    "-i", str(norm), "-vf", vf, "-frames:v", str(frames_dur),
                     "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                     "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                     str(base_main),
@@ -1007,7 +1025,7 @@ def _render_fe_17_screen_demo_zoom(
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(base_main), "-i", str(pip_clip),
                 "-loop", "1", "-framerate", str(fps), "-i", str(mask_png),
-                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-filter_complex", fc, "-map", "[v]", "-frames:v", str(frames_dur),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -1060,7 +1078,7 @@ def _render_fe_18_product_spec_compare(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(ca), "-i", str(cb),
-                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-filter_complex", fc, "-map", "[v]", "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -1126,7 +1144,7 @@ def _render_fe_19_tactics_telestrator(
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(norm),
                 "-vf", "eq=brightness=-0.06:contrast=1.06:saturation=0.88,format=yuv420p",
-                "-t", f"{dur:.3f}",
+                "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -1186,7 +1204,7 @@ def _render_fe_20_dual_speaker_podcast(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(ca), "-i", str(cb),
-                "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}",
+                "-filter_complex", fc, "-map", "[v]", "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -1228,11 +1246,11 @@ def _fe21_plan_rows(p: Dict[str, Any], pool: List[Tuple[Path, float]], dur: floa
     if not raw:
         return []
     by_path = {str(mp): k for k, (mp, _st) in enumerate(pool)}
-    total = max(1, int(round(dur * fps)))
+    total = _n_frames(dur, fps)
     rows = sorted(raw, key=lambda r: float(r.get("t0", 0.0) or 0.0))
     starts: List[Tuple[int, int]] = []
     for n, r in enumerate(rows):
-        f0 = 0 if n == 0 else max(0, min(total - 1, int(round(float(r.get("t0", 0.0) or 0.0) * fps))))
+        f0 = 0 if n == 0 else max(0, min(total - 1, int(float(r.get("t0", 0.0) or 0.0) * fps + 0.5)))
         if starts and f0 - starts[-1][0] < 3:
             continue
         clip = Path(str(r.get("clip") or "")).expanduser()
@@ -1297,7 +1315,7 @@ def _render_fe_21_cinematic_vlog_coach(
             seg_specs = plan_rows
         else:
             n_segs = max(2, int(round(dur / 3.5)))
-            total_frames = max(1, int(round(dur * fps)))
+            total_frames = _n_frames(dur, fps)
             base_f, extra_f = divmod(total_frames, n_segs)
             seg_specs = [(idx % len(pool), base_f + (1 if idx < extra_f else 0)) for idx in range(n_segs)]
         seg_paths: List[Path] = []
@@ -1305,8 +1323,16 @@ def _render_fe_21_cinematic_vlog_coach(
         for idx, (k, nf) in enumerate(seg_specs):
             mp, st = pool[k]
             seg_len = nf / fps
-            start = st + cursor.get(k, 0.0)
-            cursor[k] = cursor.get(k, 0.0) + seg_len
+            total_mp = clip_guard.source_duration(mp) or 0.0
+            avail = total_mp - st if total_mp else 0.0
+            if total_mp and avail <= 0.05:
+                st, avail = 0.0, total_mp
+            off = cursor.get(k, 0.0)
+            if avail > 0.05 and off + seg_len > avail:
+                # 同一条素材已经用到末尾：回到开头，不再把入点推过素材末尾（-ss 越界会出 0 帧）
+                off = 0.0
+            start = st + off
+            cursor[k] = off + seg_len
             sp = seg_dir / f"clip_{idx:02d}.mp4"
             _prepare_clean_clip(mp, sp, width=width, height=height, duration_s=seg_len, start_s=start, fps=fps, grade_id="none", push_pct_per_s=0.6 if idx % 2 == 0 else -0.5, vignette=False, exact_frames=nf, subject_framing=subject_framing)
             seg_paths.append(sp)
@@ -1316,7 +1342,7 @@ def _render_fe_21_cinematic_vlog_coach(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(lst),
-                "-t", f"{dur:.3f}",
+                "-frames:v", str(_n_frames(dur, fps)),
                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 str(out_raw),
@@ -1451,6 +1477,7 @@ def render_footage_edit_batch(
                 "height": h,
                 "fps": fps,
                 "durationS": float(sc["duration_s"]),
+                "frames": _n_frames(float(sc["duration_s"]), fps),
                 "omitBackground": True,
                 "bgVideo": str(base_vid),
                 "outOverlayMov": str(ov_mov),
@@ -1470,6 +1497,7 @@ def render_footage_edit_batch(
                 "height": h,
                 "fps": fps,
                 "durationS": float(sc["duration_s"]),
+                "frames": _n_frames(float(sc["duration_s"]), fps),
                 "omitBackground": False,
                 "templateSpec": hud_spec,
                 "outVideo": str(clip_path),

@@ -252,9 +252,9 @@ def synthesize_bgm(mood: str, duration_s: float, out_path: Path) -> Path:
         bar_u = bar_t / bar_s
         ch = chord_freqs[bar_idx % len(chord_freqs)]
 
-        # Smooth chord crossfade envelope within each bar
-        ch_env = min(1.0, bar_t / 0.22) * min(1.0, (bar_s - bar_t) / 0.18 + 0.35)
-        ch_env = min(1.0, ch_env)
+        # Smooth chord crossfade envelope within each bar (fades to zero at both ends so chord changes do not click)
+        ch_env = min(1.0, bar_t / 0.22) * min(1.0, (bar_s - bar_t) / 0.22)
+        ch_env = max(0.0, min(1.0, ch_env))
 
         # Warm electric-pad chord
         padL = padR = 0.0

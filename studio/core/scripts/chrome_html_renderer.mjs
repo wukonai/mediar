@@ -790,8 +790,16 @@ class WarmStageSession {
         buf = again;
       }
       if (shotOpt.format === "png" && transparent) buf = pngToRgba(buf);
+      if (ffClosed || ff.exitCode !== null) {
+        throw new Error("ffmpeg exited before all frames were written");
+      }
       if (!ff.stdin.write(buf)) {
-        await new Promise((r) => ff.stdin.once("drain", r));
+        // ffmpeg 中途退出时 drain 永远不会来：和进程退出、管道错误一起等，别挂死
+        await Promise.race([
+          new Promise((r) => ff.stdin.once("drain", r)),
+          ffDone.then(() => { throw new Error("ffmpeg exited before all frames were written"); }),
+          new Promise((_, rej) => ff.stdin.once("error", (e) => rej(new Error("ffmpeg stdin write failed: " + (e && e.message || e))))),
+        ]);
       }
     }
     ff.stdin.end();
@@ -1046,7 +1054,7 @@ async function main() {
                 const spec = job.templateSpec;
                 const fps = Math.max(1, Number(job.fps || 30));
                 const durationS = Math.max(0.2, Number(job.durationS || spec.duration_s || 3.0));
-                const totalFrames = Math.max(1, Math.round(durationS * fps));
+                const totalFrames = Number(job.frames || Math.max(1, Math.round(durationS * fps)));
                 const omitBg = Boolean(job.omitBackground ?? spec.omit_background);
                 const outVideo = path.resolve(job.outVideo || job.outPath);
                 const canParallelChunk =

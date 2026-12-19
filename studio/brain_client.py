@@ -425,8 +425,11 @@ def diagnose_performance(payload: Dict[str, Any]) -> Dict[str, Any]:
     return _local_brain().performance(payload)
 
 
-def check_compliance(*, script_text: Optional[str] = None, platforms: Optional[List[str]] = None) -> Dict[str, Any]:
+def check_compliance(*, script_text: Optional[str] = None, platforms: Optional[List[str]] = None,
+                     ocr_lines: Optional[List[str]] = None) -> Dict[str, Any]:
     payload = {"compliance_only": True, "script_text": script_text or "", "platforms": platforms}
+    if ocr_lines:
+        payload["ocr_lines"] = list(ocr_lines)
     if is_remote_mode():
         return _remote_call("POST", "/v1/brain/check-script", body=payload)
     return _local_brain().check_script(payload)

@@ -5276,11 +5276,12 @@ class Skills:
             res["_image"] = img_attach
         return res
 
-    def review_video(self, video_path, manifest_path=None, out_grid=None, return_image=True):
+    def review_video(self, video_path, manifest_path=None, out_grid=None, return_image=True, ocr_frames=True):
         res = studio_review_video(
             Path(video_path),
             manifest_path=Path(manifest_path) if manifest_path else None,
             out_grid=Path(out_grid) if out_grid else None,
+            ocr_frames=bool(ocr_frames),
         )
         img_attach = res.get("contact_sheet_jpg") or res.get("contact_sheet")
         if return_image and img_attach:
@@ -6196,10 +6197,10 @@ TOOLS = [
      S({"project_dir": STR, "scene_id": STR, "updates": {"type": "object"}, "return_image": {"type": "boolean"}},
        ["project_dir", "scene_id", "updates"]),
      lambda k, a: k.rerender_scene(a["project_dir"], a["scene_id"], a["updates"], a.get("return_image", True) is not False)),
-    ("review_video", "【成片质检】对任意成片 MP4 做技术检查（分辨率、音频与 LUFS 响度、静止帧占比），"
+    ("review_video", "【成片质检】对任意成片 MP4 做技术检查（分辨率、音频与 LUFS 响度、静止帧占比、画面 OCR 合规：股票代码/台标/图库水印），"
                      "并生成带时间码的审片总览图（直接作为图片返回），配合审美清单看图验收。",
-     S({"video_path": STR, "manifest_path": STR, "out_grid": STR, "return_image": {"type": "boolean"}}, ["video_path"]),
-     lambda k, a: k.review_video(a["video_path"], a.get("manifest_path"), a.get("out_grid"), a.get("return_image", True) is not False)),
+     S({"video_path": STR, "manifest_path": STR, "out_grid": STR, "return_image": {"type": "boolean"}, "ocr_frames": {"type": "boolean"}}, ["video_path"]),
+     lambda k, a: k.review_video(a["video_path"], a.get("manifest_path"), a.get("out_grid"), a.get("return_image", True) is not False, a.get("ocr_frames", True) is not False)),
     ("mix_audio", "专业声音母带混音：人声压缩限幅 + 情绪 BGM 铺底 + 精准毫秒级 SFX 挂轨 + EBU R128 响度标准化。",
      S({"out_path": OUT_PATH, "duration_s": NUM, "voice_path": STR, "bgm_path": STR, "bgm_mood": STR,
         "bgm_rel_db": NUM, "sfx_events": {"type": "array", "items": {"type": "object"}}, "sfx_gain_db": NUM, "lufs_target": NUM},

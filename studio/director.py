@@ -288,7 +288,7 @@ def _try_build_fcproj(
             cursor_f = 0
             v2_placed = 0
             for idx, (item_id, dur) in enumerate(zip(v1_items, durations)):
-                nf = max(1, int(round(dur * fps)))
+                nf = max(1, int(float(dur) * fps + 0.5))
                 res = fc.run(
                     "timeline.place",
                     item=item_id,
@@ -346,6 +346,99 @@ def _try_build_fcproj(
         return None, {}
     finally:
         fcmcp.CLI = prev_cli
+
+
+def _metrics_snapshot(
+    manifest: Dict[str, Any],
+    qa_report: Dict[str, Any],
+    layout_issues: Dict[str, Any],
+    audio_info: Dict[str, Any],
+    total_dur: float,
+) -> Dict[str, Any]:
+    """一条成片的轻量指标快照：锚点、字幕可读时长、镜头、响度/削波、质检与版面告警，方便多轮对比。"""
+    scenes = manifest.get("scenes") or []
+    tts_meta = manifest.get("tts_meta") if isinstance(manifest.get("tts_meta"), dict) else {}
+    retimed = tts_meta.get("retimed") if isinstance(tts_meta.get("retimed"), dict) else {}
+    anchor_fields = 0
+    coverages: List[float] = []
+    for v in retimed.values():
+        if not isinstance(v, dict):
+            continue
+        anchor_fields += int(v.get("fields") or 0)
+        try:
+            if v.get("coverage") is not None:
+                coverages.append(float(v["coverage"]))
+        except (TypeError, ValueError):
+            pass
+
+    caps = []
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        for c in sc.get("captions") or []:
+            if isinstance(c, dict) and isinstance(c.get("t0"), (int, float)) and isinstance(c.get("t1"), (int, float)):
+                caps.append((float(c["t0"]), float(c["t1"])))
+    caps.sort()
+    cap_durs = [max(0.0, b - a) for a, b in caps]
+    overlaps = sum(1 for (a0, a1), (b0, b1) in zip(caps, caps[1:]) if b0 < a1 - 1e-6)
+    min_cap = round(min(cap_durs), 3) if cap_durs else 0.0
+    avg_cap = round(sum(cap_durs) / len(cap_durs), 3) if cap_durs else 0.0
+    short_caps = sum(1 for d in cap_durs if d < 0.08 - 1e-6)
+
+    # 镜头 / 事件数：FE 原语里 shots / events / zoom_events / workout_steps / boards 都算一次画面响应
+    shot_count = 0
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        props = sc.get("props") if isinstance(sc.get("props"), dict) else {}
+        shot_count += max(1, len([e for e in (props.get("events") or []) if isinstance(e, dict)]))
+        shot_count += len([s for s in (props.get("shots") or []) if isinstance(s, dict)])
+        shot_count += len([z for z in (props.get("zoom_events") or []) if isinstance(z, dict)])
+        shot_count += len([w for w in (props.get("workout_steps") or []) if isinstance(w, dict)])
+        shot_count += len([b for b in (props.get("boards") or []) if isinstance(b, dict)])
+
+    loud = qa_report.get("loudness") if isinstance(qa_report.get("loudness"), dict) else {}
+    qs = qa_report.get("quality_score") if isinstance(qa_report.get("quality_score"), dict) else {}
+    layout_n = sum(len(v) for v in (layout_issues or {}).values() if isinstance(v, list))
+    layout_kinds: Dict[str, int] = {}
+    for v in (layout_issues or {}).values():
+        for it in v or []:
+            if isinstance(it, dict) and it.get("kind"):
+                k = str(it["kind"])
+                layout_kinds[k] = layout_kinds.get(k, 0) + 1
+
+    qa_audio = audio_info if isinstance(audio_info, dict) else {}
+    return {
+        "duration_s": round(float(total_dur or 0.0), 3),
+        "scene_count": len(scenes),
+        "shot_events": shot_count,
+        "anchors": {
+            "retimed_scenes": len(retimed),
+            "fields": anchor_fields,
+            "coverage": round(sum(coverages) / len(coverages), 4) if coverages else None,
+        },
+        "captions": {
+            "count": len(caps),
+            "min_s": min_cap,
+            "avg_s": avg_cap,
+            "under_min_s": short_caps,
+            "overlaps": overlaps,
+        },
+        "loudness": {
+            "lufs": loud.get("lufs"),
+            "true_peak_db": loud.get("true_peak_db"),
+            "lra": loud.get("lra"),
+            "clipping": bool(qa_audio.get("clipping")) if qa_audio.get("clipping") is not None else None,
+        },
+        "quality": {
+            "ok": bool(qa_report.get("ok")),
+            "score": qs.get("score"),
+            "grade": qs.get("grade"),
+            "fails": len(qa_report.get("fails") or []),
+            "warns": len(qa_report.get("warns") or []),
+        },
+        "layout": {"issues": layout_n, "kinds": layout_kinds},
+    }
 
 
 def _assemble_and_master(
@@ -523,6 +616,8 @@ def _assemble_and_master(
 
     qa_report = review_video(final_mp4, manifest_path=manifest_file, out_grid=out_dir / f"{slug}_review_grid.png")
     manifest["qa"] = qa_report
+    metrics = _metrics_snapshot(manifest, qa_report, layout_issues, audio_info, total_dur)
+    manifest["metrics"] = metrics
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
@@ -544,6 +639,7 @@ def _assemble_and_master(
         **({"contact_sheet_jpg": qa_report["contact_sheet_jpg"]} if qa_report.get("contact_sheet_jpg") else {}),
         "audio": audio_info,
         "layout_issues": layout_issues,
+        "metrics": metrics,
         "qa": qa_report,
     }
 
@@ -568,9 +664,20 @@ def _unoverlap_captions(caps: Any) -> None:
         return
     rows = [c for c in caps if isinstance(c, dict) and isinstance(c.get("t0"), (int, float)) and isinstance(c.get("t1"), (int, float))]
     rows.sort(key=lambda c: float(c["t0"]))
+    min_show = 0.08
+    for k, r in enumerate(rows):
+        t0 = float(r["t0"])
+        t1 = float(r["t1"])
+        if t1 < t0 + min_show:
+            r["t1"] = round(t0 + min_show, 3)
     for a, b in zip(rows, rows[1:]):
-        if float(a["t1"]) > float(b["t0"]) and float(b["t0"]) > float(a["t0"]):
-            a["t1"] = round(float(b["t0"]), 3)
+        at0, bt0 = float(a["t0"]), float(b["t0"])
+        if bt0 <= at0:
+            # 后一行起点不晚于前一行（零时长词 / 同一字重排）：把后一行推到前一行最短停留之后
+            bt0 = round(at0 + min_show, 3)
+            b["t0"] = bt0
+        if float(a["t1"]) > bt0:
+            a["t1"] = round(bt0, 3)
 
 
 def _manifest_voice(manifest: Dict[str, Any]) -> Optional[Path]:
@@ -1207,9 +1314,35 @@ def _preview_canvas_bg_and_props(sc: Dict[str, Any]) -> Tuple[str, Dict[str, Any
     src_raw = p.get("src_media") or sc.get("bg_media")
     if not src_raw and isinstance(p.get("clips"), list) and p["clips"]:
         first_c = p["clips"][0]
-        src_raw = first_c.get("path") if isinstance(first_c, dict) else first_c
+        src_raw = (first_c.get("media") or first_c.get("path")) if isinstance(first_c, dict) else first_c
     live_src = Path(str(src_raw)).expanduser().resolve() if src_raw and Path(str(src_raw)).expanduser().is_file() else None
 
+    if tid == "FE_13_vertical_shell_presenter":
+        # 规格里的公开字段（mode_segments / shell_layout / shell_pip）在出片时由 footage_edit 折算成几何；
+        # 预览帧不进 footage_edit，这里按 1080x1920 的同一套规则补上，不然预览永远是默认 aroll_dock/full
+        if not isinstance(p.get("_shell_geom"), dict):
+            H13 = 1920
+            layout13 = "dock" if str(p.get("shell_layout") or "").strip().lower() == "dock" else "full"
+            band13 = int(round(H13 * 0.74 / 2) * 2)
+            sp13 = p.get("shell_pip") if isinstance(p.get("shell_pip"), dict) else {}
+            try:
+                d13 = max(64, int(round(float(sp13.get("d", 1080 * 0.17)) / 2)) * 2)
+                x13 = max(0, min(1080 - d13, int(round(float(sp13.get("x", 1080 * 0.044))))))
+                y13 = max(0, min(H13 - d13, int(round(float(sp13.get("y", H13 * 0.625))))))
+            except (TypeError, ValueError):
+                d13 = max(64, int(round(1080 * 0.17 / 2)) * 2)
+                x13, y13 = int(round(1080 * 0.044)), int(round(H13 * 0.625))
+            p["_shell_geom"] = {
+                "layout": layout13, "aroll_h": band13 if layout13 == "dock" else H13,
+                "band_top": band13, "pip_x": x13, "pip_y": y13,
+                "pip_w": d13, "pip_h": d13, "pip_shape": "circle",
+            }
+        if not isinstance(p.get("_mode_segments"), list):
+            ms13 = p.get("mode_segments")
+            dur13 = float(sc.get("duration_s") or 0.0)
+            p["_mode_segments"] = list(ms13) if isinstance(ms13, list) and ms13 else [{"t0": 0.0, "t1": dur13, "mode": "aroll_dock"}]
+        p["_has_live_video"] = bool(live_src)
+        return "#111318", p, live_src
     if tid == "FE_14_whiteboard_progressive":
         th = str(p.get("theme") or "paper_cream").lower()
         bg = "#F6F1E7" if "parchment" in th else ("#F8FAFC" if "clinical" in th else ("#0F141D" if "dark_editorial" in th else ("#1B2026" if ("chalk" in th or "dark" in th) else "#FDFDFB")))
