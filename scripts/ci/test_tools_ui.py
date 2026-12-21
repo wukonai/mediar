@@ -430,6 +430,9 @@ def part_client(node, studio_doc):
         # r[24]、r[25]：数不够时的复盘卡片和右栏（「数据复盘」开着）
         {"tool": "review_performance", "text": json.dumps(review_nodata, ensure_ascii=False)},
         {"pane": "@mediar/urjarvis-mediar-tools", "queue": [doc_nodata, None, None, "empty", False, False, False, False, False, True, "", "", "72h"]},
+        # r[26]：新版桌面壳（urjarvis 0.4.9 起自带通用文件选择器 __DSH_FILE_PICKER__，没有补丁 0003 的 __MEDIAR_VIDEO_PICKER__）：路径还空着
+        {"pane": "@mediar/urjarvis-mediar-tools", "dshFilePicker": "/v/新版选的.mp4",
+         "queue": [doc_inst, None, None, "empty", False, True, "", "", "viral_yellow", "", True, "", True, "", ""]},
     ]
     # 有设置表单（形态 1 的 dsh 有 configForms）时：MediaSection 多读一次表单的状态（useForm 的 tick）
     form_cases = [
@@ -511,6 +514,12 @@ def part_client(node, studio_doc):
           a9.get("dissect-pick") is False and r[9].get("picks") == 1 and "选择视频…" in t[9] and "选一个，或者填完整路径" in t[9]
           and a9.get("dissect") is True and "dissect-pick" not in a4 and "选择视频" not in t[4] and r[4].get("picks") == 0,
           (a9, r[9].get("picks"), a4, t[9][-400:]))
+    a26 = {x["id"]: x["disabled"] for x in r[26].get("actions", [])}
+    opts26 = r[26].get("fileOptions") or {}
+    check("4. 新版桌面壳（自带通用文件选择器 __DSH_FILE_PICKER__，没有补丁 0003 的 __MEDIAR_VIDEO_PICKER__）：同样有「选择视频…」，按了打开选文件窗口并带视频过滤",
+          a26.get("dissect-pick") is False and r[26].get("picks") == 1 and "选择视频…" in t[26] and "选一个，或者填完整路径" in t[26]
+          and any(f.get("name") == "视频" and "mp4" in (f.get("extensions") or []) for f in (opts26.get("filters") or [])),
+          (a26, r[26].get("picks"), opts26))
     s10, a10 = r[10].get("sent", []), {x["id"]: x["disabled"] for x in r[10].get("actions", [])}
     check("4. 右栏「发布包」：按钮替创作者发的话里有六个平台、只出文字不上传、合集、下期预告、最近做的那套封面和这条讲什么；别的几节收着时只有这两个按钮",
           a10 == {"publish": False, "publish-open": False} and len(s10) == 1 and s10[0].startswith("给这条视频出一份发布包（抖音、视频号、B站、小红书、快手、YouTube）")

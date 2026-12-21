@@ -253,14 +253,12 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
     #     (`<runtime>/package.json`, `@deepseek-ai/dsh-desktop-runtime`, which lists every packed package
     #     incl. @urjarvis/* and @mediar/*) instead of the dsh CLI manifest (`@deepseek-ai/dsh`).
     #     Keep falling back to `@deepseek-ai/dsh` when running in an unpackaged development checkout.
+    #     urjarvis 0.4.9 moved this resolution into `install-anchor.ts` (`resolveDesktopInstallAnchor`) with the same
+    #     packaged-runtime check; skip patching then.
     host_index = urjarvis / "apps" / "desktop-host" / "src" / "index.ts"
     host_txt = host_index.read_text("utf-8").replace("\r\n", "\n")
-    fs_imp_line = "import { existsSync, readFileSync } from 'node:fs'\n"
-    if fs_imp_line not in host_txt:
-        m_imp = re.search(r"^import \{[^}]+\} from 'node:path'\n", host_txt, flags=re.M)
-        if not m_imp:
-            raise RuntimeError("Could not locate node:path import in apps/desktop-host/src/index.ts")
-        host_txt = host_txt[: m_imp.end()] + fs_imp_line + host_txt[m_imp.end() :]
+    anchor_file = urjarvis / "apps" / "desktop-host" / "src" / "install-anchor.ts"
+    anchor_impl = anchor_file.read_text("utf-8").replace("\r\n", "\n") if anchor_file.is_file() else ""
     anchor_old = "  const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')\n"
     anchor_prev = (
         "  // Mediar: resolve from the runtime project manifest so pre-bundled @mediar/* bundles are loader-visible\n"
@@ -275,14 +273,25 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
         "    ? runtimeManifest\n"
         "    : join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')\n"
     )
-    if anchor_new not in host_txt:
+    upstream_anchor = (
+        "const installAnchor = resolveDesktopInstallAnchor(runtimeDir)" in host_txt
+        and "DESKTOP_RUNTIME_PACKAGE_NAME = '@deepseek-ai/dsh-desktop-runtime'" in anchor_impl
+        and "return packagedAnchor" in anchor_impl
+    )
+    if anchor_new not in host_txt and not upstream_anchor:
+        fs_imp_line = "import { existsSync, readFileSync } from 'node:fs'\n"
+        if fs_imp_line not in host_txt:
+            m_imp = re.search(r"^import \{[^}]+\} from 'node:path'\n", host_txt, flags=re.M)
+            if not m_imp:
+                raise RuntimeError("Could not locate node:path import in apps/desktop-host/src/index.ts")
+            host_txt = host_txt[: m_imp.end()] + fs_imp_line + host_txt[m_imp.end() :]
         if anchor_prev in host_txt:
             host_txt = host_txt.replace(anchor_prev, anchor_new, 1)
         elif anchor_old in host_txt:
             host_txt = host_txt.replace(anchor_old, anchor_new, 1)
         else:
             raise RuntimeError("Could not locate installAnchor in apps/desktop-host/src/index.ts")
-    host_index.write_text(host_txt, encoding="utf-8", newline="\n")
+        host_index.write_text(host_txt, encoding="utf-8", newline="\n")
 
     # 4c. Repair Desktop profiles written by earlier Mediar development builds on every launch
     shutil.copyfile(ROOT / "packaging" / "desktop" / "mediar-profile-migration.ts",
@@ -327,10 +336,14 @@ def apply_overlay(urjarvis: Path, *, edition: str = "cn", seed_core: Path | None
             newline="\n",
         )
 
-    # 5. Apply video picker patch (0003-mediar-video-picker.patch) if not already applied
+    # 5. Apply video picker patch (0003-mediar-video-picker.patch) if not already applied.
+    #    urjarvis 0.4.9 ships the generic file picker (`__DSH_FILE_PICKER__` in preload-app.ts + `filePick` in ipc.ts,
+    #    wired from main.ts); then the web side falls back to it instead of adding a second picker IPC.
     picker_patch = ROOT / "shell" / "patches" / "0003-mediar-video-picker.patch"
     ipc_txt = (urjarvis / "apps" / "desktop" / "src" / "ipc.ts").read_text("utf-8")
-    if "mediarVideoPick" not in ipc_txt:
+    preload_txt = (urjarvis / "apps" / "desktop" / "src" / "preload-app.ts").read_text("utf-8")
+    upstream_file_picker = "__DSH_FILE_PICKER__" in preload_txt and "filePick: 'dsh-desktop:file-pick'" in ipc_txt
+    if "mediarVideoPick" not in ipc_txt and not upstream_file_picker:
         # Normalize target files & patch to LF so Windows core.autocrlf=true checkouts apply cleanly
         for rel in PICKER_PATCH_TARGETS:
             target_file = urjarvis / rel

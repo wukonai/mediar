@@ -10,6 +10,7 @@
 // 带 data-mediar-onboarding-action 的按钮记下来，c.click 里列的按一下。
 // 右栏页和引导一步的结果里：reserved 是灰着的预留按钮（data-mediar-reserved），requests 是往设置表单里写的（setupRequest 等）。
 // 右栏页的 c.videoPicker 给了时（字符串或 null）假装在桌面壳里：页面上有 __MEDIAR_VIDEO_PICKER__，pick() 返回它，结果的 picks 是按了几次。
+// c.dshFilePicker 给了时页面上有 __DSH_FILE_PICKER__（新版桌面壳自带），pick(options) 返回 [它]（给的选项在结果的 fileOptions），picks 同样计数。
 // 输出同样长度的数组，每项 {text: 卡片上所有的字, links: [{href, target, rel, data}], sent: [按卡片上的按钮替创作者发的话]}
 // （带 data-mediar-install 的按钮会被按一下；需求访谈的选项按钮（data-mediar-interview-option）按 c.click 里列的键按一下，
 // 结果的 options 是画出来的选项键；c.noInput 为真时不给卡片 inputActions，看没有输入框时画不画按钮）。jarvis_account_e2e.py 用它核对
@@ -140,8 +141,11 @@ const result = cases.map(c => {
     if (!pane) return { error: '右栏没有 ' + c.pane + ' 这一页' }
     const sent = []
     let picks = 0
+    let fileOptions = null
     if (c.videoPicker !== undefined) sandbox.window.__MEDIAR_VIDEO_PICKER__ = { pick: () => { picks++; return Promise.resolve(c.videoPicker) } }
     else delete sandbox.window.__MEDIAR_VIDEO_PICKER__
+    if (c.dshFilePicker !== undefined) sandbox.window.__DSH_FILE_PICKER__ = { pick: (options) => { picks++; fileOptions = options || null; return Promise.resolve(c.dshFilePicker ? [c.dshFilePicker] : null) } }
+    else delete sandbox.window.__DSH_FILE_PICKER__
     const injected = pane.inject ? pane.inject('s1') : {}
     stateQueue = c.queue ? c.queue.slice() : []
     const out = { text: [], links: [], buttons: [] }
@@ -149,7 +153,7 @@ const result = cases.map(c => {
     stateQueue = []
     const actions = out.buttons.filter(b => b.action)
     for (const b of actions) if (!b.disabled && b.onClick) b.onClick()
-    return { text: out.text.join(' '), links: out.links, actions: actions.map(b => ({ id: b.action, disabled: b.disabled })), sent, picks,
+    return { text: out.text.join(' '), links: out.links, actions: actions.map(b => ({ id: b.action, disabled: b.disabled })), sent, picks, fileOptions,
       reserved: out.buttons.filter(b => b.reserved).map(b => ({ id: b.reserved, disabled: b.disabled })), requests: formSets.slice() }
   }
   const key = 'mcp__mediar__' + c.tool
