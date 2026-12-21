@@ -9,6 +9,7 @@
 /work/**/*.webm
 /work/**/*.mxf
 /work/**/*.wav
+/work/**/*.mp3
 /work/**/*.aac
 /work/**/*.m4a
 /work/**/*.exr

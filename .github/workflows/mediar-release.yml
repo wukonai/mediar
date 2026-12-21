@@ -432,6 +432,20 @@ jobs:
           pattern: manifest-*
           path: work/manifests
           merge-multiple: true
+      - name: Derive the updater root public key from the offline release signing key
+        env:
+          MEDIAR_RELEASE_SIGNING_KEY: ${{ secrets.MEDIAR_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MEDIAR_RELEASE_SIGNING_KEY}" ]]; then
+            echo "::error::MEDIAR_RELEASE_SIGNING_KEY is not set. Refusing to publish a core build whose mediar update has no trust anchor; configure the offline release signing key first."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "${MEDIAR_RELEASE_SIGNING_KEY}" > "$RUNNER_TEMP/mediar-root.key"
+          chmod 0600 "$RUNNER_TEMP/mediar-root.key"
+          openssl pkey -in "$RUNNER_TEMP/mediar-root.key" -pubout -out "$RUNNER_TEMP/mediar-root.pub"
+          echo "MEDIAR_ROOT_PUBKEY=$RUNNER_TEMP/mediar-root.pub" >> "$GITHUB_ENV"
       - name: Build sealed CN mediar-core archives & Cordis plugin tarball
         run: |
           set -euo pipefail
@@ -452,6 +466,7 @@ jobs:
             --version "${ver}" \
             --release \
             --edition cn \
+            --root-pubkey "${MEDIAR_ROOT_PUBKEY}" \
             --base-url "https://mediar.wukonai.cn/downloads/runtime/core/${ver}" \
             --update-url "https://mediar.wukonai.cn/downloads/runtime/releases.json" \
             "${merge_args[@]}" \
@@ -835,6 +850,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -844,7 +861,71 @@ jobs:
           pattern: mediar*
           path: release-stage
           merge-multiple: true
-      - name: Compute SHA256SUMS.txt & publish GitHub Release
+      - name: Sign the updater manifest releases.json with the offline root key
+        env:
+          MEDIAR_RELEASE_SIGNING_KEY: ${{ secrets.MEDIAR_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MEDIAR_RELEASE_SIGNING_KEY}" ]]; then
+            echo "::error::MEDIAR_RELEASE_SIGNING_KEY is not set. Refusing to publish without a signed updater manifest."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "${MEDIAR_RELEASE_SIGNING_KEY}" > "$RUNNER_TEMP/mediar-root.key"
+          chmod 0600 "$RUNNER_TEMP/mediar-root.key"
+          openssl pkey -in "$RUNNER_TEMP/mediar-root.key" -pubout -out "$RUNNER_TEMP/mediar-root.pub"
+          ver="$(python3 -X utf8 -I -c "import json, glob; print(json.load(open(sorted(glob.glob('release-stage/mediar-core-*.json'))[0]))['version'])")"
+          python3 -X utf8 -I packaging/build.py releases \
+            --core-dir release-stage \
+            --sign-key "$RUNNER_TEMP/mediar-root.key" \
+            --out release-stage/releases.json \
+            --notes "Mediar ${ver}：核心运行时更新清单（Ed25519 签名，包内根公钥可验）。"
+          ls -lh release-stage/releases.json
+      - name: Verify the signed manifest against the anchor shipped inside the core package
+        run: |
+          set -euo pipefail
+          core="$(ls release-stage/mediar-core-*.tar.gz | head -n 1)"
+          mkdir -p extracted
+          tar xzf "${core}" -C extracted
+          pack_pub="$(python3 -X utf8 -I -c "import sys; sys.path.insert(0, 'extracted'); from studio import _build; print(_build.ROOT_PUBLIC_KEY_PEM.strip())")"
+          if [[ -z "${pack_pub}" ]]; then
+            echo "::error::The core package carries no updater root public key; mediar update would reject every manifest."
+            exit 1
+          fi
+          printf '%s\n' "${pack_pub}" > "$RUNNER_TEMP/pack-root.pub"
+          if ! diff -q <(openssl pkey -pubin -in "$RUNNER_TEMP/pack-root.pub") <(openssl pkey -pubin -in "$RUNNER_TEMP/mediar-root.pub") >/dev/null; then
+            echo "::error::The core package's updater anchor is not the key this release was signed with."
+            exit 1
+          fi
+          # Every artifact the manifest points at must be an asset of this release, named exactly as the URL says.
+          python3 -X utf8 -I -c '
+          import json, os, urllib.parse
+          feed = json.load(open("release-stage/releases.json", encoding="utf-8"))
+          core = (feed.get("payload") or {}).get("core") or {}
+          problems = []
+          for plat, spec in (core.get("platforms") or {}).items():
+              name = urllib.parse.urlsplit(str(spec.get("url") or "")).path.rsplit("/", 1)[-1]
+              if not name or not os.path.isfile(os.path.join("release-stage", name)):
+                  problems.append(plat + ": " + (name or "(no url)"))
+          if problems:
+              raise SystemExit("releases.json names artifacts this release does not carry: " + ", ".join(problems))
+          print("releases.json:", len(core.get("platforms") or {}), "platform(s), core", core.get("version"), "all present")
+          '
+          export MEDIAR_HOME="$RUNNER_TEMP/update-home"
+          export MEDIAR_ROOT_PUBLIC_KEY_PATH="$RUNNER_TEMP/mediar-root.pub"
+          python3 -X utf8 -I scripts/mediar.py update --check --json --feed release-stage/releases.json
+      - name: Compute SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-stage
+          rm -f SHA256SUMS.txt *.sha256
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: release-stage/*
+      - name: Create the release draft, upload every asset, then publish it
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -857,17 +938,44 @@ jobs:
             tag="${tag:-v0.5.0}"
             [[ "${tag}" == v* ]] || tag="v${tag}"
           fi
-          cd release-stage
-          rm -f SHA256SUMS.txt *.sha256
-          sha256sum * | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          notes="Mediar ${tag} — Open-Source AI Video Creation Studio, MediarCut Native Timeline Editor & Cordis Plugin."
+          notes="Mediar ${tag} — Open-Source AI Video Creation Studio, MediarCut Native Timeline Editor & Cordis Plugin. Installers and runtime components are checksummed in SHA256SUMS.txt; the updater manifest releases.json is Ed25519-signed by the offline release key, and the release carries a build provenance attestation."
           prerelease_flag=""
           if [[ "${{ inputs.prerelease }}" == "true" ]]; then
             prerelease_flag="--prerelease"
           fi
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            gh release upload "${tag}" * --clobber
+          published="$(gh release view "${tag}" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [[ -n "${published}" ]]; then
+            # Uploading into an existing release keeps re-runs able to fill in a platform that was re-built alone.
+            gh release upload "${tag}" release-stage/* --clobber
           else
-            gh release create "${tag}" * --title "Mediar ${tag}" --notes "${notes}" ${prerelease_flag}
+            # Create as a draft so no asset is visible until every upload succeeded; notes are generated at creation.
+            gh release create "${tag}" release-stage/* --draft --target "$GITHUB_SHA" \
+              --title "Mediar ${tag}" --notes "${notes}" --generate-notes ${prerelease_flag}
+          fi
+          if [[ -z "${published}" || "${published}" == "true" ]]; then
+            edit_args=(--draft=false)
+            if [[ "${prerelease_flag}" == "" ]]; then
+              edit_args+=(--latest)
+            fi
+            gh release edit "${tag}" "${edit_args[@]}"
+          fi
+          if gh release view "${tag}" --json isDraft --jq .isDraft | grep -qx true; then
+            echo "::error::The release is still a draft after publishing."
+            exit 1
+          fi
+      - name: Remove an incomplete draft
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          raw_tag="${{ github.ref_name }}"
+          if [[ "${raw_tag}" == v* ]]; then
+            tag="${raw_tag}"
+          else
+            tag="${{ inputs.release_tag }}"
+            tag="${tag:-v0.5.0}"
+            [[ "${tag}" == v* ]] || tag="v${tag}"
+          fi
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq .draft 2>/dev/null)" == "true" ]]; then
+            gh release delete "${tag}" --yes
           fi
