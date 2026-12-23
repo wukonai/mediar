@@ -2,7 +2,7 @@
 
 Uses zero-dependency local Chrome CDP (`studio/core/scripts/capture_web_evidence.mjs`) to capture clean,
 popup-free 2x retina official web/pricing/announcement screenshots (with optional live DOM highlighting
-and CSS selector clipping) directly usable by `FE_12`, `FE_13`, `FE_14`, and `FE_15`.
+and CSS selector clipping) directly usable by `FE_12` and `FE_13`.
 """
 from __future__ import annotations
 

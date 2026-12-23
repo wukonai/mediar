@@ -6108,7 +6108,7 @@ TOOLS = [
      S({"platform": STR, "query": STR}),
      lambda k, a: k.list_creator_playbooks(a.get("platform"), a.get("query"))),
     ("list_creator_presets_96", "查询 96 套从真片蒸馏的风格预设（25 个垂类，横屏 16:9 和竖屏 9:16），"
-                                "可按 vertical 垂类、platform 平台（bilibili/douyin）或关键词筛选，返回 preset_id、来源样片编号和用到的原语 FE_12–FE_21。"
+                                "可按 vertical 垂类、platform 平台（bilibili/douyin）或关键词筛选，返回 preset_id、来源样片编号和用到的原语。"
                                 "创作者点名要某个风格时，把查到的 preset_id 当 plan_video 的 creator_id。",
      S({"vertical": STR, "platform": STR, "query": STR, "limit": INT}),
      lambda k, a: k.list_creator_presets_96(a.get("vertical"), a.get("platform"), a.get("query"), int(a.get("limit") or 96))),
@@ -6124,7 +6124,7 @@ TOOLS = [
      )),
     ("plan_video", "【规划一条片子】读创作者的要求（prompt）、口播稿（script）和手上的素材（media_inputs：口播视频、配音、官网截图 / 网址、录屏、双人机位、对比素材、片段），"
                    "按素材形态和稿子从 96 套风格预设里选一套（creator_id 给了就用它，可以是 list_creator_presets_96 查到的 preset_id），"
-                   "默认走逐词导演（footage_edit）：按素材和稿子从 FE_12–FE_21 十种片子里路由一种（返回的 primitive），规格 draft_spec 交给 create_video；"
+                   "默认走逐词导演（footage_edit）：按素材和稿子从六个逐词导演片型（FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21）里路由一种（返回的 primitive），规格 draft_spec 交给 create_video；"
                    "也可显式传 engine='engine_a'（45 套全模态模板）或 engine='engine_s'（40 个意图组件）走老的两个引擎，规格交给 render_engine_a / render_engine_s。"
                    "\n【先看 beat_sheet 与品牌档案，再出片】返回 draft_spec（配合 case_dir 交给 render_engine_a / render_engine_s，若传了 out_dir 则自动写为 engine_a_spec.json 或 engine_s_spec.json）、"
                    "planned_template_ids、plan_token、beat_sheet 与 next_step_hint；"

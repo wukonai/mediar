@@ -1,6 +1,6 @@
 """从 0 出片（mediar Studio 的本机一半）。
 
-``create_video`` 只接 plan_video 排好的逐词导演规格（一个场景，template_id 是 FE_12–FE_21 之一）：
+``create_video`` 只接 plan_video 排好的逐词导演规格（一个场景，template_id 是 FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21 之一）：
   1. 官网证据在本机截图、证据图按规格取景；口播视频自带的人声取出来当成片人声；要配音时按服务配置合成，再按逐字时间重排画面
   2. 云端归一化规格、签 plan_token，本机按单次任务取渲染层，ffmpeg 剪实拍 + 无头 Chrome 画字和证据，合成 1080p
   3. 配乐铺底、响度标准化，出 MP4、可编辑的 FilmCraft 工程（有编辑器时）、studio_manifest.json 和审片总览图
@@ -37,11 +37,11 @@ def _render_scenes_batch(
     concurrency: int = 3,
     plan_token: Optional[str] = None,
 ) -> List[Path]:
-    """渲染逐词导演的场景（引擎 footage_edit，FE_12–FE_21），别的模板不认。"""
+    """渲染逐词导演的场景（引擎 footage_edit，FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21），别的模板不认。"""
     bad = [f"{sc.get('id')}（{sc.get('template_id')}）" for sc in scenes if sc.get("engine") != "footage_edit"]
     if bad:
         raise ValueError(
-            "出片只认逐词导演的原语 FE_12–FE_21，这些场景不是：" + "、".join(bad)
+            "出片只认逐词导演的原语（FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21），这些场景不是：" + "、".join(bad)
             + "。请先调 plan_video，把它返回的 draft_spec 原样交给 create_video"
         )
     return render_footage_edit_batch(scenes, style, work_dir, fps=fps, concurrency=concurrency, plan_token=plan_token)
@@ -647,13 +647,9 @@ def _assemble_and_master(
 _HYPIT_FE_IDS = frozenset({
     "FE_12_evidence_over_presenter",
     "FE_13_vertical_shell_presenter",
-    "FE_14_whiteboard_progressive",
-    "FE_15_meme_essay_stream",
     "FE_16_cinema_letterbox_commentary",
     "FE_17_screen_demo_zoom",
     "FE_18_product_spec_compare",
-    "FE_19_tactics_telestrator",
-    "FE_20_dual_speaker_podcast",
     "FE_21_cinematic_vlog_coach",
 })
 
@@ -1343,12 +1339,6 @@ def _preview_canvas_bg_and_props(sc: Dict[str, Any]) -> Tuple[str, Dict[str, Any
             p["_mode_segments"] = list(ms13) if isinstance(ms13, list) and ms13 else [{"t0": 0.0, "t1": dur13, "mode": "aroll_dock"}]
         p["_has_live_video"] = bool(live_src)
         return "#111318", p, live_src
-    if tid == "FE_14_whiteboard_progressive":
-        th = str(p.get("theme") or "paper_cream").lower()
-        bg = "#F6F1E7" if "parchment" in th else ("#F8FAFC" if "clinical" in th else ("#0F141D" if "dark_editorial" in th else ("#1B2026" if ("chalk" in th or "dark" in th) else "#FDFDFB")))
-        return bg, p, None
-    if tid == "FE_15_meme_essay_stream":
-        return "#050609", p, None
     if tid == "FE_16_cinema_letterbox_commentary":
         p["_has_live_video"] = bool(live_src)
         return "#050608", p, live_src
@@ -1364,17 +1354,6 @@ def _preview_canvas_bg_and_props(sc: Dict[str, Any]) -> Tuple[str, Dict[str, Any
         p["_has_live_video"] = bool(live_src)
         bg = "#F3F5F8" if str(p.get("theme") or "").lower() == "light_review" else "#0B0D12"
         return bg, p, live_src
-    if tid == "FE_19_tactics_telestrator":
-        p["_has_match_video"] = bool(live_src)
-        return "#0A1018", p, live_src
-    if tid == "FE_20_dual_speaker_podcast":
-        has_dual = bool(
-            p.get("speaker_a_media") and Path(str(p["speaker_a_media"])).expanduser().is_file()
-            and p.get("speaker_b_media") and Path(str(p["speaker_b_media"])).expanduser().is_file()
-        )
-        if not has_dual and not live_src:
-            p["_audio_podcast_stage"] = True
-        return "#111012", p, live_src
     if tid == "FE_21_cinematic_vlog_coach":
         p["_has_live_footage"] = bool(live_src)
         sm21 = str(p.get("sub_mode") or "fitness_coach").lower()

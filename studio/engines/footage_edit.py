@@ -1,6 +1,6 @@
 """逐词导演原语的本机渲染（`studio/engines/footage_edit.py`）。
 
-plan_video 排好的一条规格只有一个场景，template_id 是 FE_12–FE_21 之一：口播 / 配音 / 录屏 / 双机位这些
+plan_video 排好的一条规格只有一个场景，template_id 是六个原语之一（FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21）：口播 / 配音 / 录屏这些
 真素材由 ffmpeg 剪成底片，字、证据窗、数据卡、字幕由无头 Chrome 画成透明层（`footage_hud.html`，按单次任务从云端取），
 两层合成一条 1080p 片段。另留口播紧剪要用的静音检测（`prepare_user_footage` 用）。
 """
@@ -642,62 +642,6 @@ def _render_fe_13_vertical_shell_presenter(
     return out_raw, p
 
 
-def _render_fe_14_whiteboard_progressive(
-    sc: Dict[str, Any],
-    work_dir: Path,
-    *,
-    width: int,
-    height: int,
-    fps: int,
-    grade_id: str,
-) -> Tuple[Path, Dict[str, Any]]:
-    """FE_14_whiteboard_progressive: Tier-1 zero-camera progressive whiteboard / chalkboard canvas."""
-    p = dict(sc.get("props") or {})
-    dur = float(sc["duration_s"])
-    theme = str(p.get("theme") or "paper_cream").lower()
-    bg_hex = "#1B2026" if "chalk" in theme or "dark" in theme else "#FDFDFB"
-    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
-    ffmpeg_compat.run(
-        [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c={bg_hex}:s={width}x{height}:r={fps}:d={dur:.3f}",
-            "-an",
-            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-            str(out_raw),
-        ],
-        check=True,
-    )
-    return out_raw, p
-
-
-def _render_fe_15_meme_essay_stream(
-    sc: Dict[str, Any],
-    work_dir: Path,
-    *,
-    width: int,
-    height: int,
-    fps: int,
-    grade_id: str,
-) -> Tuple[Path, Dict[str, Any]]:
-    """FE_15_meme_essay_stream: obsidian #000000 stage for Tier-1 hard-cut roast/meme essay."""
-    p = dict(sc.get("props") or {})
-    dur = float(sc["duration_s"])
-    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
-    ffmpeg_compat.run(
-        [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c=#000000:s={width}x{height}:r={fps}:d={dur:.3f}",
-            "-an",
-            "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-            "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-            str(out_raw),
-        ],
-        check=True,
-    )
-    return out_raw, p
-
-
 def _render_fe_16_cinema_letterbox_commentary(
     sc: Dict[str, Any],
     work_dir: Path,
@@ -1108,134 +1052,6 @@ def _render_fe_18_product_spec_compare(
     return out_raw, p
 
 
-def _render_fe_19_tactics_telestrator(
-    sc: Dict[str, Any],
-    work_dir: Path,
-    *,
-    width: int,
-    height: int,
-    fps: int,
-    grade_id: str,
-) -> Tuple[Path, Dict[str, Any]]:
-    """FE_19_tactics_telestrator: live match freeze-frame telestrator OR procedural 2D tactical pitch/court/rift board."""
-    p = dict(sc.get("props") or {})
-    dur = float(sc["duration_s"])
-    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
-    src_raw = p.get("src_media") or sc.get("bg_media")
-    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
-
-    if src and src.is_file():
-        seg_dir = work_dir / f"{sc['id']}_fe19"
-        seg_dir.mkdir(parents=True, exist_ok=True)
-        norm = _prepare_clean_clip(
-            src,
-            seg_dir / "match_norm.mp4",
-            width=width,
-            height=height,
-            duration_s=dur + 0.1,
-            start_s=float(p.get("start_s", 0.0)),
-            fps=fps,
-            grade_id="none",
-            push_pct_per_s=0.0,
-            vignette=False,
-        )
-        ffmpeg_compat.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(norm),
-                "-vf", "eq=brightness=-0.06:contrast=1.06:saturation=0.88,format=yuv420p",
-                "-frames:v", str(_n_frames(dur, fps)),
-                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-                str(out_raw),
-            ],
-            check=True,
-        )
-        p["_has_match_video"] = True
-    else:
-        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#0A1018")
-        p["_has_match_video"] = False
-
-    return out_raw, p
-
-
-def _render_fe_20_dual_speaker_podcast(
-    sc: Dict[str, Any],
-    work_dir: Path,
-    *,
-    width: int,
-    height: int,
-    fps: int,
-    grade_id: str,
-) -> Tuple[Path, Dict[str, Any]]:
-    """FE_20_dual_speaker_podcast: dual-camera split podcast, single-camera interview, or studio dual-speaker audio stage."""
-    p = dict(sc.get("props") or {})
-    dur = float(sc["duration_s"])
-    out_raw = work_dir / f"{sc['id']}_fe_base.mp4"
-    seg_dir = work_dir / f"{sc['id']}_fe20"
-    seg_dir.mkdir(parents=True, exist_ok=True)
-
-    sa_raw = p.get("speaker_a_media")
-    sb_raw = p.get("speaker_b_media")
-    sa = Path(str(sa_raw)).expanduser().resolve() if sa_raw else None
-    sb = Path(str(sb_raw)).expanduser().resolve() if sb_raw else None
-    src_raw = p.get("src_media") or sc.get("bg_media")
-    src = Path(str(src_raw)).expanduser().resolve() if src_raw else None
-    is_v = width < height
-
-    if sa and sa.is_file() and sb and sb.is_file():
-        if is_v:
-            pane_w, pane_h = 980, 620
-            x_a, y_a = (width - pane_w) // 2, 220
-            x_b, y_b = (width - pane_w) // 2, 220 + pane_h + 28
-        else:
-            pane_w, pane_h = 884, 720
-            x_a, y_a = 64, 152
-            x_b, y_b = 64 + pane_w + 24, 152
-        # 口播机位里人的头在上三分之一：源片比窗口更竖时取偏上的一条，别取到下巴
-        ca = _prepare_clean_clip(sa, seg_dir / "spk_a.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False, focus_xy=(0.5, 0.15))
-        cb = _prepare_clean_clip(sb, seg_dir / "spk_b.mp4", width=pane_w, height=pane_h, duration_s=dur + 0.1, fps=fps, grade_id="none", push_pct_per_s=0.0, vignette=False, focus_xy=(0.5, 0.15))
-        fc = (
-            f"color=c=#111012:s={width}x{height}:r={fps}:d={dur:.3f}[bg];"
-            f"[bg][0:v]overlay={x_a}:{y_a}:shortest=1[tmp];"
-            f"[tmp][1:v]overlay={x_b}:{y_b}:shortest=1,format=yuv420p[v]"
-        )
-        ffmpeg_compat.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(ca), "-i", str(cb),
-                "-filter_complex", fc, "-map", "[v]", "-frames:v", str(_n_frames(dur, fps)),
-                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-                "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-                str(out_raw),
-            ],
-            check=True,
-        )
-        p["_dual_cam_layout"] = {
-            "a": {"x": x_a, "y": y_a, "w": pane_w, "h": pane_h},
-            "b": {"x": x_b, "y": y_b, "w": pane_w, "h": pane_h},
-        }
-    elif src and src.is_file():
-        _prepare_clean_clip(
-            src,
-            out_raw,
-            width=width,
-            height=height,
-            duration_s=dur,
-            start_s=float(p.get("start_s", 0.0)),
-            fps=fps,
-            grade_id="none",
-            push_pct_per_s=0.4,
-            vignette=False,
-        )
-        p["_single_cam_interview"] = True
-    else:
-        _make_solid_canvas(out_raw, width=width, height=height, fps=fps, dur=dur, hex_color="#111012")
-        p["_audio_podcast_stage"] = True
-
-    return out_raw, p
-
-
 def _fe21_plan_rows(p: Dict[str, Any], pool: List[Tuple[Path, float]], dur: float, fps: int) -> List[Tuple[int, int]]:
     """FE_21 的镜头表（``shot_plan``：每项 ``t0`` + 用哪条素材 ``clip``）→ ``[(素材序号, 帧数)]``。
 
@@ -1400,23 +1216,6 @@ def render_footage_edit_batch(
         elif tid == "FE_13_vertical_shell_presenter":
             base_vid, hud_props = _render_fe_13_vertical_shell_presenter(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
             has_live_bg, canvas_bg = True, None
-        elif tid == "FE_14_whiteboard_progressive":
-            base_vid, hud_props = _render_fe_14_whiteboard_progressive(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
-            wb_theme = str(hud_props.get("theme") or "paper_cream").lower()
-            if "parchment" in wb_theme:
-                canvas_bg = "#F6F1E7"
-            elif "clinical" in wb_theme:
-                canvas_bg = "#F8FAFC"
-            elif "dark_editorial" in wb_theme:
-                canvas_bg = "#0F141D"
-            elif "chalk" in wb_theme or "dark" in wb_theme:
-                canvas_bg = "#1B2026"
-            else:
-                canvas_bg = "#FDFDFB"
-            has_live_bg = False
-        elif tid == "FE_15_meme_essay_stream":
-            base_vid, hud_props = _render_fe_15_meme_essay_stream(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
-            has_live_bg, canvas_bg = False, "#000000"
         elif tid == "FE_16_cinema_letterbox_commentary":
             base_vid, hud_props = _render_fe_16_cinema_letterbox_commentary(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
             has_live_bg = bool(hud_props.get("_has_live_video"))
@@ -1429,21 +1228,16 @@ def render_footage_edit_batch(
             base_vid, hud_props = _render_fe_18_product_spec_compare(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
             has_live_bg = bool(hud_props.get("_has_live_video") or hud_props.get("_dual_live_compare"))
             canvas_bg = None if has_live_bg else ("#F3F5F8" if str(hud_props.get("theme") or "").lower() == "light_review" else "#0B0D12")
-        elif tid == "FE_19_tactics_telestrator":
-            base_vid, hud_props = _render_fe_19_tactics_telestrator(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
-            has_live_bg = bool(hud_props.get("_has_match_video"))
-            canvas_bg = None if has_live_bg else "#0A1018"
-        elif tid == "FE_20_dual_speaker_podcast":
-            base_vid, hud_props = _render_fe_20_dual_speaker_podcast(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
-            has_live_bg = bool(hud_props.get("_dual_cam_layout") or hud_props.get("_single_cam_interview"))
-            canvas_bg = None if has_live_bg else "#111012"
         elif tid == "FE_21_cinematic_vlog_coach":
             base_vid, hud_props = _render_fe_21_cinematic_vlog_coach(sc, fe_work, width=w, height=h, fps=fps, grade_id=grade_id)
             has_live_bg = bool(hud_props.get("_has_live_footage"))
             sm21 = str(hud_props.get("sub_mode") or "fitness_coach").lower()
             canvas_bg = None if has_live_bg else ("#F4F0E6" if sm21 == "poetic_craft" else ("#12161F" if sm21 == "fitness_coach" else "#0E1015"))
         else:
-            raise ValueError(f"出片只认逐词导演的原语 FE_12–FE_21，收到 '{tid}'：请先调 plan_video，把它返回的 draft_spec 原样交给 create_video")
+            raise ValueError(
+                f"出片只认逐词导演剩下的原语（FE_12 / FE_13 / FE_16 / FE_17 / FE_18 / FE_21），收到 '{tid}'："
+                "白板、黑底大字、战术板、双人对谈 12-22 删了；请先调 plan_video，把它返回的 draft_spec 原样交给 create_video"
+            )
 
         # Normalize captions for footage_hud.html
         caps = sc.get("captions")

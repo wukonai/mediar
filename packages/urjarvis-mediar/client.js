@@ -1410,11 +1410,19 @@ window.__ModuleLoader__.load({
             f.fix_hint ? h('div', { style: { color: C.dim, fontSize: 12 } }, '怎么改：' + f.fix_hint) : null)),
           other.map(([m, color, label], i) => h('div', { key: 'o' + i }, Row(label, short(m, 160), color)))) : null)
     }
-    // 桌面壳（S-5）补丁 0003 给的系统选文件窗口（只列视频，也能切到所有文件）；网页版没有，只有输入框
+    // 桌面壳（S-5）补丁 0003 给的系统选文件窗口（只列视频，也能切到所有文件）；新版桌面壳（urjarvis 0.4.9 起）
+    // 自带通用文件选择器 __DSH_FILE_PICKER__ 时也用它；网页版没有，只有输入框
     function videoPicker() {
       const w = typeof window !== 'undefined' ? window : globalThis
       const p = w && w.__MEDIAR_VIDEO_PICKER__
-      return p && typeof p.pick === 'function' ? p : null
+      if (p && typeof p.pick === 'function') return p
+      const f = w && w.__DSH_FILE_PICKER__
+      if (f && typeof f.pick === 'function') {
+        return { pick: () => Promise.resolve(f.pick({
+          filters: [{ name: '视频', extensions: ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi', 'flv', 'ts', 'mts'] }, { name: '所有文件', extensions: ['*'] }],
+        })).then(r => Array.isArray(r) ? (r[0] || null) : (r || null)) }
+      }
+      return null
     }
 
     // 拆参考视频（dissect_reference_video，免费、在这台电脑上跑）：要拆参考视频扩展；没装时这里就是装扩展的卡片
